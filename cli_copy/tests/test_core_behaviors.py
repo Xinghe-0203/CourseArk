@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -311,6 +312,43 @@ class CoreBehaviorTests(unittest.TestCase):
         self.assertEqual(headers["User-Agent"], first)
         # 调用方显式给了 UA 时不覆盖
         self.assertEqual(client._inject_ua({"User-Agent": "custom"})["User-Agent"], "custom")
+
+    def test_antispider_cooldown_is_shared_across_processes(self):
+        """跨进程冷却：CLI 单进程能跑通、WebUI 多进程跑不通，差别就在这点。
+
+        每个 Worker 子进程各有一个 RequestClient；若冷却只在自己内存里，
+        A 进程冷却时 B 进程照打，平台看到「永远有人在请求」→ 202 无限续期
+        （实测 WebUI 145 次 202，CLI 0 次）。
+        """
+        import json
+        import tempfile
+
+        from core.request_client import RequestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "antispider_state.json"
+            # 两个「进程」= 两个客户端实例，指向同一个共享状态文件
+            with patch("core.request_client.get_user_data_path", lambda name: str(state_path)):
+                first = RequestClient()
+                second = RequestClient()
+                self.assertFalse(first.needs_manual_verification)
+                for _ in range(3):
+                    first._note_antispider("https://x/cards")
+                self.assertTrue(first.needs_manual_verification)
+                # 第二个实例没有自己触发过，也必须看到同样的判定
+                self.assertTrue(second.needs_manual_verification)
+                self.assertEqual(second.antispider_streak, 3)
+                self.assertGreater(second.antispider_until, time.time())
+
+                data = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(data["streak"], 3)
+                self.assertGreater(data["until"], 0)
+
+                # 200 正常返回后清零，两个实例都恢复
+                second._write_shared_state(0.0, 0)
+                # 读取有 0.5s TTL 缓存，模拟「下一次请求」需要越过缓存
+                first._state_cache = (0.0, 0, 0)
+                self.assertFalse(first.needs_manual_verification)
 
     def test_antispider_streak_escalates_and_gives_up(self):
         """连续反爬：冷却递增，达到阈值后判定需要人工验证并停止重试。"""

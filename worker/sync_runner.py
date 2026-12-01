@@ -102,11 +102,20 @@ def main() -> int:
                           stage="course",
                           payload={"done": index, "total": total, "course": course.course_name,
                                    "mission_fn": mission_fn, "mission_all": mission_all})
-            if consecutive_errors >= 5:
-                sink.emit("sync_progress", "连续多门课程任务点读取失败，提前结束本次同步（课程列表已保存）",
-                          level="warning", stage="course",
+            # 连续反爬达到阈值（平台要人工验证）或连续 5 门课读取失败时提前收尾：
+            # 继续对每门课发请求只会把账号/IP 推得更远，而且会拖长同步时长。
+            from core.request_client import get_client as _get_client
+            needs_verify = _get_client().needs_manual_verification
+            if needs_verify or consecutive_errors >= 5:
+                reason = ("连续触发平台反爬验证，需要人工验证" if needs_verify
+                          else "连续多门课程任务点读取失败")
+                sink.emit("sync_progress",
+                          f"{reason}，提前结束本次同步（课程列表已保存）",
+                          level="error" if needs_verify else "warning", stage="course",
                           payload={"done": index, "total": total, "course": "",
                                    "mission_fn": 0, "mission_all": 0})
+                sink.emit("antispider_required", reason, level="error", stage="antispider",
+                          payload={"done": index, "total": total})
                 break
             if index < total:
                 threading.Event().wait(0.25)

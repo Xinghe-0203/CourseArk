@@ -10,6 +10,71 @@
 
 ---
 
+## v2.5.5 · 反爬冷却跨进程共享 + 续跑幂等（对照 CLI 定位根因）
+
+> 起因：用户指出「同一个账号用 D:\CODE\AutoChaoxingCLI\AutoChaoxingCLI 可以完整刷
+> Photoshop 这门课，但用课舟（WebUI）就是刷不动」。这个对照非常关键——同一个账号、
+> 同一门课、同一台机器，一边 0 次 202，一边 145 次。
+
+### 一、对照取证
+
+| | CLI（AutoChaoxingCLI） | WebUI（课舟） |
+| --- | --- | --- |
+| 进程模型 | **单进程**，`_client = RequestClient()` 一个单例 | 每个任务一个 Worker **子进程** |
+| 反爬冷却存放 | 进程内存 → **全局唯一** | 各进程一份 → **互不可见** |
+| 同账号并发 | `accounts.max_workers` 只是账号级，单账号内串行 | `scheduler.max_active_workers = 20` |
+| 实测 202 | **0 次**（三个日志文件全部为 0） | **145 次**（Photoshop 单课 60 次） |
+
+CLI 三个日志（`autochaoxing.log` 3.8MB + 两个滚动文件）里 `状态码202` 与
+`触发反爬虫` 都是 **0**；Photoshop 阶段每分钟约 34~42 次 GET。同一账号在 WebUI 里
+却是「冷却 130~186 秒 → 第一枪又 202」的无限续期。
+
+**根因**：`RequestClient._antispider_until` 是进程内存里的 `time.monotonic()`。
+CLI 只有一个客户端，A 课程触发冷却后整个程序停手；WebUI 有 N 个 Worker 进程，
+A 进程在冷却时 B 进程照常发请求 —— 平台看到的是「永远有人在请求」，
+所以冷却对平台完全无效。
+
+### 二、第二处根因：续跑不幂等，把 1 个任务放大成 20 个
+
+同一份数据里还有一条惊人的记录：
+
+```
+run-ecb3250c6ce8：25 个任务 / 1 门课程
+「重试任务已创建（来源 6f9b8872）」×26，全部落在 9 秒内（1796120123→1796120132）
+原任务 6f9b8872 状态：interrupted ← 从未改变
+```
+
+`retry_task` 是「用原参数快照**新建** pending 任务」，原任务状态不变；而总览的
+「继续执行」横幅是按 interrupted 任务算的，所以**横幅永远存在**。用户以为没生效
+就连点了 26 次，于是同一门课排了 27 个任务，调度器（上限 20）把它们一起放出来。
+
+### 三、修法
+
+1. **反爬冷却跨进程共享**（`cli_copy/core/request_client.py`）
+   - 冷却截止时间与连续计数写入 `<数据目录>/antispider_state.json`
+     （原子替换写，0.5s 读取缓存避免高频 stat）。
+   - `_throttle` / `needs_manual_verification` / `antispider_until` 全部读共享值；
+     时间基准从 `monotonic()` 改为 `time.time()`（跨进程可比）。
+   - 200 正常返回时把共享计数清零，所有进程一起恢复。
+2. **续跑幂等**（`app/task_manager.py::retry_task`）
+   同一 `(账号, 课程, 班级, 功能)` 已有在途任务（pending/running/paused…）时
+   **直接返回它**，不再新建。连点「继续执行」只会复用同一个任务。
+3. **同步 Worker 也检查共享判定**（`worker/sync_runner.py`）
+   判定需要人工验证时提前收尾并上报 `antispider_required`，不再逐门课硬撑。
+
+### 四、验证
+
+- 新增用例：
+  - `test_antispider_cooldown_is_shared_across_processes`：两个客户端实例共享同一
+    状态文件，A 触发 3 次后 B 也立刻判定需要验证；清零后两边一起恢复。
+  - `test_retry_is_idempotent_while_a_replacement_is_queued`：连续 retry 三次只得到
+    一个 pending 任务。
+- 全量：`pytest tests cli_copy/tests -q` → **599 passed, 1 skipped**；
+  `npm --prefix frontend test` → 50 passed；`tools/ui_check.py` → 64 项全通过；
+  `tools/smoke_test.py --mock` → 53 通过 0 失败。
+
+---
+
 ## v2.5.4 · 反爬判定重构：Photoshop 类长章节课程不再空转
 
 > 起因：用户反馈「刷 PS 这门课总是不成功」。回放桌面版数据目录

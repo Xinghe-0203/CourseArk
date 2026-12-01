@@ -193,6 +193,19 @@ class TaskManager:
         row = self.db.get_task(task_id)
         if not row:
             raise KeyError("任务不存在")
+        # 幂等：同一门「账号 + 课程 + 功能」已经有排队中的续跑任务时，直接返回它。
+        # 实测（v2.5.4 取证）：原任务一直是 interrupted（retry 只新建不改原状态），
+        # 于是总览的「继续执行」横幅长期存在，用户连点 26 次 → 9 秒内建了 26 个
+        # 同课程任务 → 20 个 Worker 进程同时抓同一门课，平台必然判定脚本。
+        for pending in self.db.list_tasks({"status": "pending,starting,logging_in,"
+                                           "loading_courses,running,pausing,paused"},
+                                          limit=100):
+            if (pending["account_id"] == row["account_id"]
+                    and pending.get("course_id") == row.get("course_id")
+                    and pending.get("class_id") == row.get("class_id")
+                    and pending.get("feature") == row.get("feature")
+                    and pending["id"] != task_id):
+                return self.db.get_task(pending["id"])
         account = self.db.get_account_snapshot(row["account_id"]) if hasattr(self.db, "get_account_snapshot") else None
         new_id = new_task_id()
         snapshot = self._load_params(row)

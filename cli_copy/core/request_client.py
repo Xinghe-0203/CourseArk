@@ -11,6 +11,8 @@ AutoChaoxingCLI - 线程安全的HTTP请求客户端
 7. 仅对幂等GET请求自动重试（服务器错误5xx）
 """
 
+import json
+import os
 import random
 import threading
 import time
@@ -22,6 +24,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from core.exceptions import AntispiderException, RequestException
+from core.paths import get_user_data_path
 
 # User-Agent 池 — 现代浏览器，轮换使用降低被识别风险
 USER_AGENT_POOL = [
@@ -50,6 +53,15 @@ ANTISPIDER_COOLDOWN_JITTER = 60  # 冷却抖动范围
 # 实测（Photoshop 121 章的课程）：每次冷却结束的第一次请求必然再被 202，
 # 4 页的章节能空转 49 分钟——平台要的是人工验证，不是等时间。
 ANTISPIDER_GIVE_UP_AFTER = 3
+
+# 反爬冷却的跨进程共享文件（相对用户数据目录）。
+# 这一点是「CLI 能跑通、WebUI 跑不通」的分水岭：
+#   CLI  = 单进程 → _antispider_until 天然全局唯一，A 课程触发后整个程序停手；
+#   WebUI = 每个任务一个 Worker 子进程 → 各自一份冷却，A 在冷却时 B 继续打，
+#           平台看到「永远有人在请求」，冷却完全失效（实测 145 次 202）。
+ANTISPIDER_STATE_FILE = "antispider_state.json"
+# 冷却文件的读取缓存：每 N 秒最多 stat 一次，避免高频请求把磁盘打满。
+_ANTISPIDER_STATE_TTL = 0.5
 
 # 请求延迟配置
 REQUEST_DELAY_BASE = 1.0  # 基础请求延迟
@@ -94,7 +106,10 @@ class RequestClient:
         self._ua_index = random.randint(0, len(USER_AGENT_POOL) - 1)
         self._fixed_ua: str = USER_AGENT_POOL[self._ua_index]
         # 连续反爬计数：成功一次清零，超过阈值直接判定需要人工验证。
+        # 该计数落在共享文件里（见 _shared_state），因此跨 Worker 进程可见。
         self._antispider_streak: int = 0
+        # 共享冷却缓存：(读到的时间, until, streak)
+        self._state_cache: tuple = (0.0, 0.0, 0)
 
     def init_from_config(self, config: dict):
         """
@@ -151,8 +166,8 @@ class RequestClient:
 
     @property
     def antispider_until(self) -> float:
-        """获取当前反爬虫冷却截止时间"""
-        return self._antispider_until
+        """当前反爬冷却截止时间（epoch 秒，跨进程共享）。"""
+        return self._shared_until()
 
     @property
     def timeout(self) -> int:
@@ -177,30 +192,100 @@ class RequestClient:
             # 暂停/停止只在请求之间的安全边界生效，不打断进行中的网络请求
             runtime.checkpoint()
             with self._lock:
-                now = time.monotonic()
-                if now < self._antispider_until:
-                    remaining = self._antispider_until - now
+                now = time.time()
+                until = self._shared_until()
+                if now < until:
+                    remaining = until - now
                     extra = random.uniform(1, 10)
                     wait = remaining + extra
                     logger.warning(f"反爬虫冷却中，等待 {remaining:.0f}+{extra:.0f} 秒")
                 else:
+                    monotonic_now = time.monotonic()
                     min_gap = self._time_delay if self._if_delay else 0
                     gap = min_gap + random.uniform(0, self._delay_jitter)
-                    wait = max(0.0, self._last_request_time + gap - now)
+                    wait = max(0.0, self._last_request_time + gap - monotonic_now)
                     if wait <= 0:
                         # 预留本次请求时间槽，其他线程醒来后会重新计算
-                        self._last_request_time = now
+                        self._last_request_time = monotonic_now
                         return
             runtime.sleep(wait)
 
+    # --------------------------------------------------------
+    # 跨进程反爬状态（共享文件）
+    # --------------------------------------------------------
+
+    def _state_path(self) -> str:
+        """共享状态文件路径；环境里没有数据目录时退化为进程内状态。"""
+        try:
+            return get_user_data_path(ANTISPIDER_STATE_FILE)
+        except Exception:
+            return ""
+
+    def _read_shared_state(self, force: bool = False) -> tuple:
+        """读取 (until_epoch, streak)；带 TTL 缓存，避免每个请求都 stat。
+
+        读失败（文件不存在/被写一半）按「无冷却」处理，不能让部署问题
+        把整条请求链路堵死。
+        """
+        now = time.monotonic()
+        cached_at, until, streak = self._state_cache
+        if not force and now - cached_at < _ANTISPIDER_STATE_TTL:
+            return until, streak
+        path = self._state_path()
+        until_value, streak_value = 0.0, 0
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                until_value = float(data.get("until", 0) or 0)
+                streak_value = int(data.get("streak", 0) or 0)
+            except (OSError, ValueError, TypeError):
+                until_value, streak_value = 0.0, 0
+        self._state_cache = (now, until_value, streak_value)
+        self._antispider_until = until_value
+        self._antispider_streak = streak_value
+        return until_value, streak_value
+
+    def _write_shared_state(self, until: float, streak: int):
+        """写回共享状态（原子替换，避免别的进程读到半截 JSON）。"""
+        path = self._state_path()
+        self._antispider_until = until
+        self._antispider_streak = streak
+        self._state_cache = (time.monotonic(), until, streak)
+        if not path:
+            return
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump({"until": until, "streak": streak, "updated": time.time()},
+                          handle)
+            os.replace(tmp, path)
+        except OSError:
+            # 写失败只影响跨进程协作，本进程内存里的值仍然生效
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def _shared_until(self) -> float:
+        """当前有效的冷却截止时间（epoch 秒）。"""
+        until, _ = self._read_shared_state()
+        return until
+
     @property
     def needs_manual_verification(self) -> bool:
-        """连续反爬已超过阈值：平台要求的是人工验证，继续冷却重试没有意义。"""
-        return self._antispider_streak >= ANTISPIDER_GIVE_UP_AFTER
+        """连续反爬已超过阈值：平台要求的是人工验证，继续冷却重试没有意义。
+
+        读的是跨进程共享计数——别的 Worker 已经被判定需要验证时，本进程也
+        应当立刻停手，否则「A 在冷却、B 继续打」正是 WebUI 反爬失效的原因。
+        """
+        _, streak = self._read_shared_state()
+        return streak >= ANTISPIDER_GIVE_UP_AFTER
 
     @property
     def antispider_streak(self) -> int:
-        return self._antispider_streak
+        _, streak = self._read_shared_state()
+        return streak
 
     def _note_antispider(self, url: str = ""):
         """累计连续反爬次数并压低本次冷却后的重试节奏。
@@ -208,30 +293,38 @@ class RequestClient:
         - 第 1 次：常规冷却（120–180s），等平台限流窗口过去；
         - 第 2 次起：冷却时间翻倍，避免「冷却刚结束就再撞一枪」；
         - 达到阈值：标记 needs_manual_verification，调用方应放弃重试并提示用户。
+
+        计数与冷却都写进共享文件：同一账号可能有多个 Worker 进程，只有
+        跨进程可见的冷却才对平台有效（这是 CLI 能跑通、WebUI 跑不通的根因）。
         """
-        self._antispider_streak += 1
-        streak = self._antispider_streak
-        seconds = ANTISPIDER_COOLDOWN_BASE
-        if streak >= 2:
-            # 第 2 次起翻倍：实测每次冷却刚结束的第一枪都会被 202 打回，
-            # 固定 120s 只会让冷却被无限续期。
-            seconds = ANTISPIDER_COOLDOWN_BASE * min(2 ** (streak - 1), 8)
-        if streak < ANTISPIDER_GIVE_UP_AFTER:
-            self._trigger_antispider(seconds)
-        else:
-            logger.error(
-                f"连续 {streak} 次反爬（{url[:90]}），判定需要人工验证，停止重试")
+        with self._lock:
+            current_until, current_streak = self._read_shared_state(force=True)
+            streak = current_streak + 1
+            seconds = ANTISPIDER_COOLDOWN_BASE
+            if streak >= 2:
+                seconds = ANTISPIDER_COOLDOWN_BASE * min(2 ** (streak - 1), 8)
+            if streak < ANTISPIDER_GIVE_UP_AFTER:
+                jitter = random.uniform(0, ANTISPIDER_COOLDOWN_JITTER)
+                new_until = time.time() + seconds + jitter
+                # 只延长，不缩短（多个进程可能同时触发）
+                new_until = max(current_until, new_until)
+                self._write_shared_state(new_until, streak)
+                end_time = time.strftime('%H:%M:%S', time.localtime(new_until))
+                logger.warning(f"触发反爬虫，冷却 {seconds + jitter:.0f} 秒 (至 {end_time})")
+            else:
+                self._write_shared_state(current_until, streak)
+                logger.error(
+                    f"连续 {streak} 次反爬（{url[:90]}），判定需要人工验证，停止重试")
 
     def _trigger_antispider(self, seconds: float = ANTISPIDER_COOLDOWN_BASE):
-        """触发反爬虫冷却，带随机抖动（线程安全）"""
+        """兼容旧调用点：按共享状态延长冷却。"""
         with self._lock:
+            current_until, streak = self._read_shared_state(force=True)
             jitter = random.uniform(0, ANTISPIDER_COOLDOWN_JITTER)
-            new_until = time.monotonic() + seconds + jitter
-            # 只延长冷却期，不缩短
-            if new_until > self._antispider_until:
-                self._antispider_until = new_until
-                end_time = time.strftime('%H:%M:%S', time.localtime(time.time() + seconds + jitter))
-                logger.warning(f"触发反爬虫，冷却 {seconds + jitter:.0f} 秒 (至 {end_time})")
+            new_until = max(current_until, time.time() + seconds + jitter)
+            self._write_shared_state(new_until, streak)
+            end_time = time.strftime('%H:%M:%S', time.localtime(new_until))
+            logger.warning(f"触发反爬虫，冷却 {seconds + jitter:.0f} 秒 (至 {end_time})")
 
     @staticmethod
     def _check_antispider(text: str, url: str = ""):
@@ -281,7 +374,10 @@ class RequestClient:
                 self._note_antispider(url)
                 raise
             # 200 正常返回：说明这轮「限流」已经过去，连续计数清零。
-            self._antispider_streak = 0
+            # 同步写回共享文件，否则别的进程会一直以为「还在连续反爬」。
+            with self._lock:
+                if self._read_shared_state()[1]:
+                    self._write_shared_state(0.0, 0)
             return text
         else:
             raise RequestException(response, method)

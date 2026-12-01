@@ -208,7 +208,7 @@ class DealCourse:
                     return ""
                 # 读取全局冷却剩余时间，避免在冷却期内重试
                 with client.lock:
-                    remaining = client.antispider_until - time.monotonic()
+                    remaining = client.antispider_until - time.time()  # epoch 秒，跨进程共享
                 wait_time = max(remaining + 5, 30)
                 logger.warning(f"触发反爬虫({e})，等待{wait_time:.0f}秒后重试")
                 # runtime.sleep：反爬冷却期间保持暂停/停止响应（v2.4.0 T1）

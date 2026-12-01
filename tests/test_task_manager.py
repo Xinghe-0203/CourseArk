@@ -265,6 +265,34 @@ def test_retry_creates_new_task_with_same_params(manager):
 # 重启恢复
 # ============================================================
 
+def test_retry_is_idempotent_while_a_replacement_is_queued(manager):
+    """连点「继续执行」不能建出 26 个同课程任务。
+
+    实测（v2.5.4）：原任务停在 interrupted（retry 只新建不改原状态），
+    总览横幅长期存在，用户 9 秒内点 26 次 → 26 个同课程 pending 任务 →
+    20 个 Worker 同时抓同一门课，平台必然判脚本。同一 (账号/课程/班级/功能)
+    已有在途任务时应直接复用它。
+    """
+    from app import accounts
+
+    account = accounts.create_account("13800006001", "pw", label="甲")
+    manager.db.create_task({
+        "id": "old-task", "run_id": "run-r", "account_id": account["id"],
+        "account_label": "甲", "course_id": "c1", "class_id": "k1", "cpi": "1",
+        "course_name": "课程", "feature": "course_all", "status": "interrupted",
+        "params": {}, "created_at": 1.0,
+    })
+    first = manager.retry_task("old-task")
+    assert first["status"] == "pending"
+    # 再来两次：应返回同一个任务，而不是新建两个
+    assert manager.retry_task("old-task")["id"] == first["id"]
+    assert manager.retry_task("old-task")["id"] == first["id"]
+    pending = manager.db.list_tasks({"status": "pending"})
+    same_course = [t for t in pending
+                   if t["course_id"] == "c1" and t["feature"] == "course_all"]
+    assert len(same_course) == 1, [t["id"] for t in same_course]
+
+
 def test_recovery_marks_active_tasks_interrupted(sandbox):
     db = Database()
     hub = events.EventHub()

@@ -49,6 +49,13 @@
   生僻字（`忑速忝忔忞忟…`），模型照抄就会提交乱码答案。新增 `cli_copy/core/answer_quality.py`，
   在题干解析、作答、答案缓存三层拦截；答题缓存页会提示旧版/疑似乱码记录，并可二次确认后
   一键清理（旧缓存题干里的部首码位在 v2.5.2 归一后已无法命中）。
+- 反爬冷却跨进程共享（v2.5.5）：你指出「同一个账号用原版 CLI 能完整刷 Photoshop，
+  课舟却刷不动」——这个对照直接定位了根因。原版 CLI 是单进程、`RequestClient` 单例，
+  反爬冷却天然全局唯一（三个日志里 202 为 **0** 次）；课舟每个任务一个 Worker 子进程，
+  冷却只存在各自进程内存里，A 在冷却时 B 照常请求，平台看到「永远有人在请求」，
+  202 被无限续期（实测 145 次）。现在冷却时间与连续计数写到
+  `data/antispider_state.json`，所有 Worker 共享；同时修掉「继续执行」不幂等
+  （实测同一课程 9 秒内被建了 26 个任务，20 个 Worker 同时抓同一门课）。
 - 反爬处理重构（v2.5.4）：解决「刷 Photoshop 这类长章节课程总是不成功」。取证发现
   一门 121 章的课程抓到第 48~60 章必触发 202，此后每页都死在同一次冷却里（单章实测
   空转 49 分钟）。三个根因都已修掉：① UA 改为进程内固定（此前每个请求都随机换 UA，
@@ -146,7 +153,7 @@ python run.py
 
 在 [GitHub Releases](https://github.com/Xinghe-0203/CourseArk/releases) 下载：
 
-- `CourseArk-2.5.3-Setup.exe`：Windows x64 安装版。
+- `CourseArk-2.5.3-Setup.exe`：Windows x64 安装版（v2.5.5 建议重新打包）。
 - `CourseArk-2.5.3-Portable.exe`：Windows x64 便携版。
 
 桌面版内置 Python 运行时，不要求最终用户安装 Python 或 Node.js。关闭应用时会停止本机服务和 Worker。为兼容现有安装，桌面数据目录继续使用 `%APPDATA%\AutoCxWebUI`；安装包不包含账号、配置、答题缓存或任务数据库。
