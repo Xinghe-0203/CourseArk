@@ -241,7 +241,12 @@ sys.exit(1)
 
     listener = threading.Thread(target=listen, daemon=True)
     listener.start()
-    time.sleep(1.5)  # 等待订阅建立（期间会先收到历史 backlog）
+    # 等待订阅真正建立并收到历史 backlog：固定 sleep 不可靠——httpx 首次建连
+    # 在新进程里可能要 2~3 秒，1.5 秒时 backlog 还是 0，会把「补发正常」误判成失败。
+    # 这里轮询到有数据为止（最多 10 秒）。
+    deadline_backlog = time.time() + 10
+    while time.time() < deadline_backlog and not collected:
+        time.sleep(0.2)
 
     from app.main import hub
     backlog_seen = len(collected)

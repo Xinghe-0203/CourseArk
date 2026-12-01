@@ -282,6 +282,16 @@ Worker 通过 `runtime.emit` 写事件，`app/database.py` 落库，`app/narrati
 - **前后端路径一致性**：`node tools/audit_api_paths.mjs` 会把 `@router` 注册路径与
   前端 `request()/fetch()` 字面量做形状比对（参数段折叠成 `:x`），改接口名后跑一次，
   避免前端静默 404。
+- **反爬判定（v2.5.4）**：`RequestClient` 的 UA 在**进程内固定**（同一 Cookie 不再
+  在几十种浏览器之间跳变）；连续反爬计数 `_antispider_streak` 在 200 正常返回时清零，
+  第 2 次起冷却翻倍，达到 `ANTISPIDER_GIVE_UP_AFTER=3` 时 `needs_manual_verification=True`。
+  所有抓取入口（`deal_course._safe_doGet`、`deal_chapter`、`deal_video._doGet_with_retry`）
+  都必须检查该标志：**判定需要人工验证时立即放弃并上报 `antispider_required` 事件**，
+  不得继续在冷却里重试——实测固定 120s 冷却会让「冷却结束→第一枪 202→再冷却」
+  无限续期，单页可空转 8~12 分钟。
+- **同账号串行调度**：`TaskManager._tick` 用 `_busy_accounts()` 跳过「该账号已有非暂停
+  任务」的 pending 行，不同账号之间仍并行。同一 Cookie 同时开多个任务会把请求速率
+  叠到 ~2.5 req/s，是实测触发 202 的主因之一。
 - **控件尺寸单一来源**：`tokens.css` 的 `--h-control`(28px) / `--h-control-sm`(24px) 由
   `base.css` 的按钮、输入框、搜索框、筛选条、分页统一引用，不再各自写 25/26/27/28/30px。
   `.muted` / `.hint` 必须保留（模板有 23 处引用，v2.4.0 曾误删导致说明文字按正文色显示）。

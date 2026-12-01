@@ -68,12 +68,17 @@ const liveLine = computed(() => {
 });
 const verificationHint = computed(() => {
   const hit = events.value.find((e) => {
-    const text = `${e.message || ""}`;
+    const text = `${e.message || ""} ${e.narrative?.title || ""}`;
+    // 连续反爬（antispider_required）与考试码/验证码同属「必须人工处理」，
+    // 都应当以警示条而不是普通日志的形式出现在详情顶部。
     return (
-      text.includes("安全验证") || text.includes("考试码") || text.includes("验证码")
+      text.includes("安全验证") ||
+      text.includes("考试码") ||
+      text.includes("验证码") ||
+      text.includes("需要人工验证")
     );
   });
-  return hit ? String(hit.message || "") : "";
+  return hit ? String(hit.message || hit.narrative?.title || "") : "";
 });
 const filtered = computed(() =>
   (tab.value === "activity"

@@ -253,13 +253,31 @@ class TaskManager:
             active = self._active_slots()
         if active >= limit:
             return
+        # 同账号串行：同一 Cookie 同时开多个任务时，请求速率会叠加到 ~2.5 req/s
+        # （实测 3 个任务并发最容易触发 202）。这里让每条账号一次只占一个槽，
+        # 排队的同账号任务等前一个结束；不同账号之间仍可并行。
+        busy_accounts = self._busy_accounts()
         for row in self.db.pending_tasks(limit=limit - active):
             with self._lock:
                 if row["id"] in self._running:
                     continue
                 if self._active_slots() >= limit:
                     break
+                if row["account_id"] in busy_accounts:
+                    continue
+            busy_accounts.add(row["account_id"])
             self._launch(row)
+
+    def _busy_accounts(self) -> set:
+        """当前占用并发槽（非暂停态）的账号集合。"""
+        busy = set()
+        for task_id in self._running:
+            handle = self._running.get(task_id)
+            if handle is not None and handle.status not in _SLOT_EXEMPT_STATUSES:
+                row = self.db.get_task(task_id)
+                if row and row.get("account_id"):
+                    busy.add(row["account_id"])
+        return busy
 
     def _active_slots(self) -> int:
         """v2.4.0 T4：并发槽按「非暂停态的常驻 Worker」计。

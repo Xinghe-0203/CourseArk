@@ -45,6 +45,8 @@ STAGE_TEXT = {
     "course_started": "开始处理课程",
     "chapter_started": "处理章节",
     "stage_changed": "进入下一阶段",
+    # 连续反爬达到阈值：不是网络抖动，必须人工验证
+    "antispider_required": "需要人工验证",
 }
 
 # 任务级结果
@@ -96,6 +98,16 @@ def describe(event: str, message: str, level: str = "info", stage: str = "",
     payload = payload or {}
     text = _clean(message)
     name = _extract_name(message)
+
+    # ---- 平台验证（连续反爬）----
+    if event == "antispider_required":
+        return {
+            "kind": "notice",
+            "actor": "平台验证",
+            "title": "需要人工验证",
+            "detail": text or "连续触发平台反爬验证，请在浏览器完成人机验证",
+            "level": "error",
+        }
 
     # ---- 任务级结果 ----
     if event in RESULT_TEXT:

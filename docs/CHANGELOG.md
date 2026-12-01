@@ -10,6 +10,81 @@
 
 ---
 
+## v2.5.4 · 反爬判定重构：Photoshop 类长章节课程不再空转
+
+> 起因：用户反馈「刷 PS 这门课总是不成功」。回放桌面版数据目录
+> （`%APPDATA%\AutoCxWebUI/webui.db`）里 Photoshop 图形图像处理的 4 个任务后，
+> 确认**不是课程本身的问题，是反爬处理策略的问题**：一门 121 章的课程，
+> 抓到第 48~60 章就必然触发 202，然后此后**每页都死在同一次冷却里**。
+
+### 一、取证（Photoshop 121 章，4 个任务都卡在 5.x~6.x 章）
+
+- 全库 `task_events`：**145 次** 202 反爬，其中 **202 次集中在 Photoshop**（4 个任务：
+  44 / 44 / 22 / 7 次），其它课程最高 10 次。
+- 单个任务里「同一页被反复打回」：`5.9.3 调整色相和饱和度` 的 4 页，每一页都是
+  **冷却结束 → 第一枪 202 → 再等 120~180 秒 → 再 202**，实测从首次 202 到放弃用了
+  **2946 秒（49 分钟）**，随后下一章继续撞同一面墙。
+- 相邻 202 的间隔：`143, 147, 184, …, 149, 173` 秒 —— **全部 ≥ 冷却时长**，
+  说明「冷却一结束就打」这个节奏对平台来说是同一个自动化会话，毫无说服力。
+- 触发前的请求量：Photoshop 每个任务在首次 202 前已发出 **115~151 次** `knowledge/cards`，
+  而同账号并发的 3 个任务把同 IP 速率叠到 **~2.5 req/s**。
+- 同账号同时跑 3 个任务（`ea1c8616 / 082d9a91 / 61c6b934`）的请求峰值正好落在
+  Photoshop 撞墙的窗口里。
+
+### 二、三个根因
+
+1. **每个请求都随机换 UA**（`RequestClient._inject_ua` → `random.choice(USER_AGENT_POOL)`）。
+   Cookie 是登录那一刻那个 UA 签发的，之后同一 Cookie 在几十种浏览器之间跳变，
+   是「自动化脚本」最明显的指纹。大请求量课程最先被判定。
+2. **反爬只冷却、不升级**。`_trigger_antispider` 固定 120s + 抖动，冷却后第一枪必再 202；
+   `max_retries=3` 意味着单页要空转 4 次冷却 ≈ 8~12 分钟，才会前进到下一页继续撞。
+   平台要的是**人工验证**，不是等时间。
+3. **同账号可并发多个任务**。同一 Cookie 同时开 3 个任务，请求速率叠加，
+   等于自己加速撞墙。
+
+### 三、修法
+
+- `cli_copy/core/request_client.py`
+  - UA 改为**进程内固定**（`_fixed_ua`），`rotate_ua` 只决定跨进程是否可能不同；
+    同一会话内不再跳变。已有显式 UA 不被覆盖。
+  - 新增连续反爬计数 `_antispider_streak`：200 正常返回即清零；
+    第 1 次常规冷却，第 2 次起**冷却翻倍**（最长 8×），达到
+    `ANTISPIDER_GIVE_UP_AFTER = 3` 时置 `needs_manual_verification`，不再冷却重试。
+- `cli_copy/functions/deal_course.py`
+  - `_safe_doGet` 在连续反爬达到阈值时立即放弃本页，日志写明「需要人工验证」；
+  - `deal_chapter` 一旦判定需要验证，就置 `antispider_blocked` 并发
+    `antispider_required` 事件（level=error），**不再继续翻页**。
+- `cli_copy/functions/course_execution.py`：发现阶段被判定需验证时**直接终止整门课**，
+  抛 `AntispiderException("连续 N 次触发平台反爬验证，请在学习通完成人机验证后再执行")`，
+  剩余章节不再逐页撞墙。
+- `cli_copy/functions/deal_video.py`：视频上报的重试同样遵守该判定。
+- `app/task_manager.py`：**同账号串行**。调度时跳过「该账号已有非暂停任务的 pending 行」，
+  不同账号之间仍可并行（`_busy_accounts()`）。这条把同 Cookie 的请求速率压回单任务水平。
+- `app/presentation.py` / `app/narrative.py`：新增 `antispider_required` 分类与叙事
+  （`kind=notice`、标题「需要人工验证」、动作「打开学习通完成验证后继续任务」），
+  任务详情顶部会以警示条显示，而不是当成普通日志。
+- 前端：`TaskDrawer` 的验证提示条识别「需要人工验证」；设置页把
+  `max_active_workers` 与 `rotate_ua` 的说明改成与当前行为一致。
+
+### 四、影响与验证
+
+- **任务总耗时**：长章节课程不再在冷却里空转；撞墙时几秒内就给出
+  「请去学习通完成人机验证」的结论，而不是耗 49 分钟然后继续跑下一章。
+- **不再无限续期**：冷却指数退避 + 连续 3 次即放弃，避免「越跑越触发」的负循环。
+- 新增用例：
+  - `test_user_agent_is_fixed_within_one_process`（UA 固定、显式 UA 不被覆盖）
+  - `test_antispider_streak_escalates_and_gives_up`（冷却升级 + 200 清零）
+  - `test_same_account_runs_one_task_at_a_time`（同账号串行、跨账号并行）
+  - `test_antispider_required_event_is_visible_with_action`（可见告警 + 动作提示）
+- 全量：`python -m pytest tests cli_copy/tests -q` → **597 passed, 1 skipped**；
+  `npm --prefix frontend test` → 50 passed；`python tools/ui_check.py` → **64 项全通过**；
+  `python tools/smoke_test.py --mock` → 53 通过 0 失败。
+- 顺手修掉 smoke 里一个长期不稳的断言：SSE backlog 原先固定 `sleep(1.5)` 后立刻取数，
+  而新进程里 httpx 首次建连可能要 2~3 秒，于是「补发正常」被误判成失败（实测连续 3 次必挂，
+  与本次改动无关）。改成轮询到有数据（最多 10 秒）。
+
+---
+
 ## v2.5.3 · 填空题乱码答案拦截、旧缓存清理与界面重构
 
 > 起因：用户反馈「有些填空题提交上的答案是乱码字，这些只能在学习通的网站上看到」。

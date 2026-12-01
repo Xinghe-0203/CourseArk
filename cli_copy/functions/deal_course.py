@@ -59,6 +59,8 @@ class DealCourse:
         self.mission_list = []
         self.video_mode = Config.get("video.mode", "hybrid")
         self.max_workers = Config.get("video.max_workers", 20)
+        # 连续反爬达到阈值后置位：剩余章节不再逐页撞墙，直接终止本课程
+        self.antispider_blocked = False
 
     clean_name = staticmethod(_clean_name)
 
@@ -159,6 +161,16 @@ class DealCourse:
                 self.log.warning(
                     f"章节'{chapter_name}'第{page + 1}页任务数据读取失败"
                     f"（网络原因），本章任务可能不完整: {e}")
+                # 连续反爬已判定需要人工验证：继续翻页只会给同一面墙再撞几次，
+                # 直接收手并把结论抛给用户（由 course_execution 中止整个课程）。
+                client = get_client()
+                if client.needs_manual_verification:
+                    self.antispider_blocked = True
+                    runtime.emit("antispider_required", self._antispider_abort_reason(),
+                                 stage="antispider", level="error",
+                                 payload={"chapter": chapter_name,
+                                          "streak": client.antispider_streak})
+                    break
                 continue
         if failed_pages:
             from core import runtime
@@ -174,26 +186,42 @@ class DealCourse:
         return attach_list
 
     def _safe_doGet(self, url: str, headers: dict, max_retries: int = 3) -> str:
-        """安全的GET请求（遇错跳过，重试3次）"""
+        """安全的 GET：网络错误静默跳过；反爬按「连续次数」决定是否值得重试。
+
+        实测（Photoshop 121 章课程）：每次冷却结束的第一次请求必然再被 202，
+        4 页的章节空了 49 分钟才放弃，随后下一章继续撞同一面墙。平台要的是
+        人工验证，不是等时间——所以连续反爬达到阈值时立即放弃，由上层把
+        「需要人工验证」报给用户，而不是把整个任务耗在冷却里。
+        """
         for attempt in range(max_retries + 1):
             try:
                 return doGet(url=url, headers=headers)
             except AntispiderException as e:
-                if attempt < max_retries:
-                    # 读取全局冷却剩余时间，避免在冷却期内重试
-                    client = get_client()
-                    with client.lock:
-                        remaining = client.antispider_until - time.monotonic()
-                    wait_time = max(remaining + 5, 30)
-                    logger.warning(f"触发反爬虫({e})，等待{wait_time:.0f}秒后重试")
-                    # runtime.sleep：反爬冷却期间保持暂停/停止响应（v2.4.0 T1）
-                    runtime.sleep(wait_time)
-                else:
+                client = get_client()
+                if client.needs_manual_verification:
+                    logger.error(
+                        f"连续 {client.antispider_streak} 次反爬，需要人工验证，"
+                        f"本页放弃：{url[:90]}")
+                    return ""
+                if attempt >= max_retries:
                     logger.error("反爬虫重试后仍失败，放弃此请求")
                     return ""
+                # 读取全局冷却剩余时间，避免在冷却期内重试
+                with client.lock:
+                    remaining = client.antispider_until - time.monotonic()
+                wait_time = max(remaining + 5, 30)
+                logger.warning(f"触发反爬虫({e})，等待{wait_time:.0f}秒后重试")
+                # runtime.sleep：反爬冷却期间保持暂停/停止响应（v2.4.0 T1）
+                runtime.sleep(wait_time)
             except RequestException:
                 return ""
         return ""
+
+    def _antispider_abort_reason(self) -> str:
+        """连续反爬时给用户的结论：不是「稍后重试」，而是必须去网页端验证。"""
+        client = get_client()
+        return (f"连续 {client.antispider_streak} 次触发平台反爬验证，"
+                f"请在浏览器打开学习通完成人机验证后再执行本课程")
 
     def _safe_read_card_count(self, knowledge_id) -> int:
         """安全获取章节的总页码数"""

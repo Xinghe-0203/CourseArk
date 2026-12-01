@@ -27,7 +27,9 @@ LOG_CATEGORIES = (
 )
 EVENT_CATEGORIES = {'login_failed': 'login', 'task_failed': 'task', 'interrupted': 'task',
                     'force_stop': 'task', 'sync_failed': 'sync', 'worker_exit': 'worker',
-                    'worker_crash': 'worker', 'chapter_warning': 'chapter'}
+                    'worker_crash': 'worker', 'chapter_warning': 'chapter',
+                    # 连续反爬需要人工验证：与「冷却中」同属平台验证类
+                    'antispider_required': 'antispider'}
 # v2.4.0 T10：worker_exit 从隐藏名单移除——终局事件用户必须能看到；
 # worker_crash 记录 Worker 进程异常死亡（SIGKILL/OOM/崩溃），同样可见。
 HIDDEN_EVENTS = ('log', 'task_progress', 'media_progress')

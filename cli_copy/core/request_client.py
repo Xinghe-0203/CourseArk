@@ -46,6 +46,11 @@ ANTISPIDER_KEYWORDS = ['antispiderShowVerify', 'antispider']
 ANTISPIDER_COOLDOWN_BASE = 120  # 基础冷却秒数
 ANTISPIDER_COOLDOWN_JITTER = 60  # 冷却抖动范围
 
+# 连续多少次反爬就判定「需要人工验证」，不再冷却重试。
+# 实测（Photoshop 121 章的课程）：每次冷却结束的第一次请求必然再被 202，
+# 4 页的章节能空转 49 分钟——平台要的是人工验证，不是等时间。
+ANTISPIDER_GIVE_UP_AFTER = 3
+
 # 请求延迟配置
 REQUEST_DELAY_BASE = 1.0  # 基础请求延迟
 REQUEST_DELAY_JITTER = 0.5  # 延迟抖动范围
@@ -83,8 +88,13 @@ class RequestClient:
         # requests.Session 不保证线程安全，实际网络操作串行化
         self._session_lock = threading.Lock()
 
-        # UA索引
+        # UA 在整个进程生命周期内固定：Cookie 是登录时那个 UA 签发的，
+        # 若每个请求都换 UA，就等于告诉平台「同一 Cookie 从几十种浏览器发请求」。
+        # 实测这是 202 反爬的主要诱因之一（大请求量的课程最先撞上）。
         self._ua_index = random.randint(0, len(USER_AGENT_POOL) - 1)
+        self._fixed_ua: str = USER_AGENT_POOL[self._ua_index]
+        # 连续反爬计数：成功一次清零，超过阈值直接判定需要人工验证。
+        self._antispider_streak: int = 0
 
     def init_from_config(self, config: dict):
         """
@@ -112,8 +122,9 @@ class RequestClient:
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
 
-        # 设置默认headers
-        ua = random.choice(USER_AGENT_POOL) if self._rotate_ua else DEFAULT_USER_AGENT
+        # 设置默认headers：UA 在本进程内固定（见 __init__ 的说明）。
+        # rotate_ua 只决定「跨进程」是否可能不同，不影响同一会话内的一致性。
+        ua = self._fixed_ua if self._rotate_ua else DEFAULT_USER_AGENT
         self._glo_headers = {
             "User-Agent": ua,
         }
@@ -149,8 +160,12 @@ class RequestClient:
         return self._glo_timeout
 
     def _get_random_ua(self) -> str:
-        """获取随机User-Agent"""
-        return random.choice(USER_AGENT_POOL)
+        """获取本进程固定的 User-Agent。
+
+        历史行为是每个请求 random.choice(USER_AGENT_POOL)：同一 Cookie 在
+        几十种 UA 之间跳变，是「自动化脚本」最明显的指纹。
+        """
+        return self._fixed_ua
 
     def _throttle(self):
         """
@@ -178,6 +193,35 @@ class RequestClient:
                         return
             runtime.sleep(wait)
 
+    @property
+    def needs_manual_verification(self) -> bool:
+        """连续反爬已超过阈值：平台要求的是人工验证，继续冷却重试没有意义。"""
+        return self._antispider_streak >= ANTISPIDER_GIVE_UP_AFTER
+
+    @property
+    def antispider_streak(self) -> int:
+        return self._antispider_streak
+
+    def _note_antispider(self, url: str = ""):
+        """累计连续反爬次数并压低本次冷却后的重试节奏。
+
+        - 第 1 次：常规冷却（120–180s），等平台限流窗口过去；
+        - 第 2 次起：冷却时间翻倍，避免「冷却刚结束就再撞一枪」；
+        - 达到阈值：标记 needs_manual_verification，调用方应放弃重试并提示用户。
+        """
+        self._antispider_streak += 1
+        streak = self._antispider_streak
+        seconds = ANTISPIDER_COOLDOWN_BASE
+        if streak >= 2:
+            # 第 2 次起翻倍：实测每次冷却刚结束的第一枪都会被 202 打回，
+            # 固定 120s 只会让冷却被无限续期。
+            seconds = ANTISPIDER_COOLDOWN_BASE * min(2 ** (streak - 1), 8)
+        if streak < ANTISPIDER_GIVE_UP_AFTER:
+            self._trigger_antispider(seconds)
+        else:
+            logger.error(
+                f"连续 {streak} 次反爬（{url[:90]}），判定需要人工验证，停止重试")
+
     def _trigger_antispider(self, seconds: float = ANTISPIDER_COOLDOWN_BASE):
         """触发反爬虫冷却，带随机抖动（线程安全）"""
         with self._lock:
@@ -200,12 +244,12 @@ class RequestClient:
                 raise AntispiderException(url=url, detail=f"检测到反爬虫页面: {keyword}")
 
     def _inject_ua(self, headers: dict) -> dict:
-        """注入随机User-Agent"""
+        """补上本进程固定的 User-Agent（已有 UA 不覆盖）"""
         headers = dict(headers) if headers else {}
         if not self._rotate_ua:
             return headers
         if "User-Agent" not in headers:
-            headers["User-Agent"] = self._get_random_ua()
+            headers["User-Agent"] = self._fixed_ua
         return headers
 
     def _handle_response(self, response, url: str, if_full_back: bool,
@@ -219,11 +263,11 @@ class RequestClient:
             return response
 
         if response.status_code == 202:
-            self._trigger_antispider(ANTISPIDER_COOLDOWN_BASE)
+            self._note_antispider(url)
             raise AntispiderException(url=url, detail="状态码202，触发反爬虫验证")
 
         if response.status_code == 403:
-            self._trigger_antispider(ANTISPIDER_COOLDOWN_BASE)
+            self._note_antispider(url)
             text = response.text[:500] if response.text else ""
             if 'passport.chaoxing.com' in text or 'login' in text.lower():
                 logger.error("Cookie可能已过期，403响应含登录页面特征")
@@ -231,7 +275,13 @@ class RequestClient:
 
         if response.status_code == 200:
             text = response.text
-            self._check_antispider(text, url)
+            try:
+                self._check_antispider(text, url)
+            except AntispiderException:
+                self._note_antispider(url)
+                raise
+            # 200 正常返回：说明这轮「限流」已经过去，连续计数清零。
+            self._antispider_streak = 0
             return text
         else:
             raise RequestException(response, method)

@@ -300,6 +300,39 @@ class CoreBehaviorTests(unittest.TestCase):
             Config._data = old_data
         self.assertEqual([call[2] for call in video.calls], [3, 4])
 
+    def test_user_agent_is_fixed_within_one_process(self):
+        """同一进程内 UA 必须固定：每请求随机 UA 会让 Cookie 与浏览器标识错位，
+        是「自动化脚本」最明显的指纹（大请求量课程最先被 202 打回）。"""
+        client = RequestClient()
+        client.init_from_config({})
+        first = client._get_random_ua()
+        self.assertEqual({client._get_random_ua() for _ in range(20)}, {first})
+        headers = client._inject_ua({})
+        self.assertEqual(headers["User-Agent"], first)
+        # 调用方显式给了 UA 时不覆盖
+        self.assertEqual(client._inject_ua({"User-Agent": "custom"})["User-Agent"], "custom")
+
+    def test_antispider_streak_escalates_and_gives_up(self):
+        """连续反爬：冷却递增，达到阈值后判定需要人工验证并停止重试。"""
+        from core.request_client import (
+            ANTISPIDER_GIVE_UP_AFTER, AntispiderException,
+        )
+        from types import SimpleNamespace
+
+        client = RequestClient()
+        client._if_delay = False
+        self.assertFalse(client.needs_manual_verification)
+        for _ in range(ANTISPIDER_GIVE_UP_AFTER):
+            rsp = SimpleNamespace(status_code=202, url="https://x/", text="")
+            with self.assertRaises(AntispiderException):
+                client._handle_response(rsp, "https://x/", False)
+        self.assertEqual(client.antispider_streak, ANTISPIDER_GIVE_UP_AFTER)
+        self.assertTrue(client.needs_manual_verification)
+        # 200 正常返回后连续计数清零
+        client._handle_response(SimpleNamespace(status_code=200, text="ok", url="https://x/"),
+                                "https://x/", False)
+        self.assertFalse(client.needs_manual_verification)
+
     def test_external_session_has_no_chaoxing_cookie_or_post_retry(self):
         client = RequestClient()
         client.init_from_config(Config._default_config())

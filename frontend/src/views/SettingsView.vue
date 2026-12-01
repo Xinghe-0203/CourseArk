@@ -45,7 +45,7 @@ const labels: Record<string, string> = {
 /** 每个设置项的一句说明，随输入框一起显示，避免只看字段名猜含义。 */
 const hints: Record<string, string> = {
   "scheduler.sync_on_start": "打开程序后自动读取已登录账号的课程与任务点。",
-  "scheduler.max_active_workers": "同时运行的任务上限，过大可能触发平台验证。",
+  "scheduler.max_active_workers": "同时运行的任务上限。同一账号一次只跑一个任务，不同账号可并行；数值过大更容易触发平台验证。",
   "scheduler.stop_grace_seconds": "发出停止指令后等待任务收尾的秒数。",
   "llm.base_url": "兼容 OpenAI 协议的接口地址，例如 https://api.deepseek.com/v1。",
   "llm.api_key": "只保存在本机；已保存的密钥不会回显，留空表示继续使用。",
@@ -69,7 +69,7 @@ const hints: Record<string, string> = {
   "advanced.request_delay_jitter": "在基础间隔上叠加的随机浮动，让请求节奏更像人工。",
   "advanced.max_retries": "单步失败后的重试次数，0 表示不重试。",
   "advanced.retry_delay": "两次重试之间的等待秒数。",
-  "advanced.rotate_ua": "轮换浏览器标识，降低被平台识别为脚本的概率。",
+  "advanced.rotate_ua": "每个任务进程使用一个固定浏览器标识（不再逐请求轮换），降低被平台判定为脚本的概率。",
   "advanced.log_level": "诊断日志的详细程度，排查问题时可临时调低。",
   "server.port": "本机 WebUI 端口，修改后需要重启服务。",
   "storage.log_retention_days": "诊断日志保留天数，过期自动清理。",

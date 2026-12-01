@@ -39,14 +39,23 @@ FINAL_CONFIRM_DELAYS = (5, 10, 15)
 
 
 def _doGet_with_retry(url, headers, video_name, max_retry=MAX_ANTISPIDER_RETRY):
-    """带反爬虫重试的doGet封装"""
+    """带反爬虫重试的 doGet 封装。
+
+    与章节抓取共用同一套判定：连续反爬达到阈值时平台要的是人工验证，
+    继续在冷却里重试只会白耗时间（实测一次可空转十几分钟）。
+    """
     for attempt in range(max_retry):
         try:
             return doGet(url, headers)
         except AntispiderException as e:
+            client = get_client()
+            if client.needs_manual_verification:
+                logger.error(
+                    f"视频'{video_name}'连续 {client.antispider_streak} 次触发反爬，"
+                    f"需要人工验证，放弃本次上报")
+                raise
             if attempt < max_retry - 1:
                 # 读取全局冷却剩余时间
-                client = get_client()
                 with client.lock:
                     remaining = client.antispider_until - time.monotonic()
                 wait_time = max(remaining + 5, 30)

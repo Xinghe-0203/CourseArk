@@ -242,6 +242,26 @@ def test_work_submit_event_presentation_and_narrative():
     assert "5 题未成功" in item["detail"]
 
 
+def test_antispider_required_event_is_visible_with_action():
+    """连续反爬判定需要人工验证：必须作为可见告警上屏，并给出「去验证」的动作，
+    而不是埋在普通日志里（用户会误以为是网络抖动）。"""
+    from app import narrative, presentation
+
+    shown = presentation.describe(
+        "antispider_required", "连续 3 次触发平台反爬验证，请在浏览器打开学习通完成人机验证",
+        level="error", stage="antispider", payload={"streak": 3})
+    assert shown["category"] == "antispider"
+    assert shown["visible"] is True
+    assert "验证" in shown["action"]
+
+    item = narrative.describe(
+        "antispider_required", "连续 3 次触发平台反爬验证，请在浏览器打开学习通完成人机验证",
+        level="error", stage="antispider")
+    assert item["kind"] == "notice"
+    assert item["level"] == "error"
+    assert "人工验证" in item["title"]
+
+
 def test_chapter_warning_event_presentation_and_narrative():
     """章节页抓取失败升级为可见事件：按章节类呈现，附处置动作。"""
     from app import narrative, presentation

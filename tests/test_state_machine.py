@@ -184,3 +184,39 @@ def test_default_settings_unchanged_by_t4(sandbox):
     assert value == 8
     grace = settings.resolve("scheduler.stop_grace_seconds", 25)
     assert grace == 25
+
+def test_same_account_runs_one_task_at_a_time(manager, monkeypatch):
+    """同账号串行：同一 Cookie 同时开多个任务会把请求速率叠到 ~2.5 req/s，
+    这是实测最容易触发 202 反爬的配置。不同账号之间仍可并行。"""
+    from app import accounts
+
+    a1 = accounts.create_account("13800009001", "pw", label="甲")
+    a2 = accounts.create_account("13800009002", "pw", label="乙")
+    launched = []
+    monkeypatch.setattr(manager, "_launch", lambda row: launched.append(row["id"]))
+    # 句柄是伪造的，跳过真实进程轮询（_prune_finished 需要 process.poll()）
+    monkeypatch.setattr(manager, "_prune_finished", lambda: None)
+    for index in range(3):
+        manager.db.create_task({
+            "id": f"same-a-{index}", "run_id": "run-x", "account_id": a1["id"],
+            "account_label": "甲", "course_id": f"c{index}", "class_id": "k",
+            "cpi": "1", "course_name": f"课程{index}", "feature": "course_all",
+            "status": "pending", "params": {}, "created_at": 1.0 + index,
+        })
+    manager.db.create_task({
+        "id": "other-b-0", "run_id": "run-y", "account_id": a2["id"],
+        "account_label": "乙", "course_id": "cb", "class_id": "k",
+        "cpi": "1", "course_name": "乙课程", "feature": "course_all",
+        "status": "pending", "params": {}, "created_at": 9.0,
+    })
+
+    class FakeHandle:
+        status = "running"
+        stop_requested_at = None
+        force_stopped = False
+        process = None
+
+    manager._running = {"same-a-0": FakeHandle()}
+    manager._tick()
+    # 账号甲已有一个在跑 → 其余两个排队；账号乙不受影响
+    assert launched == ["other-b-0"], launched

@@ -59,6 +59,9 @@ class CourseExecution:
             if h.ui:
                 h.ui.start_section(chapter.get('name', ''), index, len(h.mission_list))
             cards = h.deal_chapter(chapter)
+            # 章节抓取阶段被判定「需要人工验证」：后面的章节不再逐页撞墙
+            if getattr(h, 'antispider_blocked', False):
+                break
             if not cards:
                 job = {'id': 'chapter:' + str(chapter.get('knowledge_id')), 'name': chapter.get('name', '章节'),
                        'kind': 'chapter', 'chapter': chapter, 'media': None, 'defaults': {}}
@@ -127,6 +130,15 @@ class CourseExecution:
                 h.ui.record_course_result(0, 1, 0)
             return {'success': 0, 'failed': 1}
         self.discover()
+        # 章节抓取阶段连续反爬：平台要求人工验证，继续跑只会把剩下的章节
+        # 也耗在冷却里（实测单章 49 分钟）。这里直接终止并给出明确结论。
+        if getattr(h, 'antispider_blocked', False):
+            from core.exceptions import AntispiderException
+            from core.request_client import get_client
+            client = get_client()
+            raise AntispiderException(
+                url="", detail=(f"连续 {client.antispider_streak} 次触发平台反爬验证，"
+                                f"请在学习通完成人机验证后再执行"))
         if kinds is not None:
             self.jobs = [j for j in self.jobs if j['kind'] in kinds or j['kind'] == 'chapter']
         if not self.jobs:
