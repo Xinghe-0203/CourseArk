@@ -5,6 +5,7 @@
 <p align="center">
   <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.0/CourseArk-3.0.0-Setup.exe">下载 Windows 安装版</a></strong>
   · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.0/CourseArk-3.0.0-Portable.exe">下载便携版</a>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.0/SHA256SUMS.txt">SHA-256 校验值</a>
   · <a href="https://github.com/Xinghe-0203/CourseArk/releases/tag/v3.0.0">v3.0.0 发布说明</a>
   · <a href="docs/CHANGELOG.md">更新日志</a>
 </p>
@@ -18,7 +19,7 @@
 
 ## 第一次使用
 
-Windows x64 用户可以直接安装，也可以下载便携版运行。两个版本都内置 Python，使用同一份桌面端数据。升级前请先退出旧版，并备份数据目录。
+Windows x64 用户可以直接安装，也可以下载便携版运行。两个版本都内置 Python，使用同一份桌面端数据。升级前请先退出旧版，并备份数据目录。\n\n安装包尚未进行代码签名，Windows 首次运行时可能显示 SmartScreen 提示。下载后可用上方 SHA-256 校验值核对文件。
 
 1. **添加账号**　打开「账号」，添加自己有权使用的账号，依次点击「验证登录」和「同步课程」。
 2. **选择课程**　在「课程」切换账号，核对课程名称、已完成的任务点和最近一次任务。
