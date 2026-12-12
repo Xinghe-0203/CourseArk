@@ -65,9 +65,10 @@ jobs:
       - name: Prepare release checksums and notes
         shell: pwsh
         run: |
+          $version = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
           $files = @(
-            "desktop/dist/CourseArk-$env:GITHUB_REF_NAME-Setup.exe",
-            "desktop/dist/CourseArk-$env:GITHUB_REF_NAME-Portable.exe"
+            "desktop/dist/CourseArk-$version-Setup.exe",
+            "desktop/dist/CourseArk-$version-Portable.exe"
           )
           foreach ($file in $files) {
             if (-not (Test-Path $file)) { throw "Build artifact missing: $file" }
@@ -87,12 +88,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v')
           gh release view $tag --repo Xinghe-0203/CourseArk
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --repo Xinghe-0203/CourseArk --draft --title "课舟 CourseArk $tag" --notes-file desktop/dist/release-notes.md
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          gh release upload $tag desktop/dist/CourseArk-$tag-Setup.exe desktop/dist/CourseArk-$tag-Portable.exe desktop/dist/SHA256SUMS.txt --repo Xinghe-0203/CourseArk --clobber
+          gh release upload $tag desktop/dist/CourseArk-$version-Setup.exe desktop/dist/CourseArk-$version-Portable.exe desktop/dist/SHA256SUMS.txt --repo Xinghe-0203/CourseArk --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release edit $tag --repo Xinghe-0203/CourseArk --draft=false --latest --notes-file desktop/dist/release-notes.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
