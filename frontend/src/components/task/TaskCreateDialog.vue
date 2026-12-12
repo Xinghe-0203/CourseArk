@@ -759,16 +759,16 @@ function isDone(item: CatalogItem): boolean {
   border-color: var(--text);
 }
 .feature-card.on {
-  border-color: var(--text);
-  background: var(--surface-hover);
-  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 .feature-card b {
   font-size: var(--fs-md);
   color: var(--text);
 }
 .feature-card.on b {
-  color: var(--text);
+  color: var(--accent-ink);
 }
 .feature-card small {
   font-size: var(--fs-xs);
@@ -780,9 +780,9 @@ function isDone(item: CatalogItem): boolean {
   height: 28px;
 }
 .account-chip.on {
-  border-color: var(--text);
-  background: var(--surface-hover);
-  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 .account-chip.off {
   opacity: 0.55;

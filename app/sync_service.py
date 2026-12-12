@@ -8,6 +8,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -91,12 +92,17 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
     def _consume():
         result = None
         failure = None
+        failure_payload = None
+        missing_module = None
         try:
             for text in iter_lines(process):
                 if not text:
                     continue
                 record = parse_record(text)
                 if record is None:
+                    match = re.fullmatch(r"ModuleNotFoundError: No module named '([\w.]{1,100})'", text)
+                    if match:
+                        missing_module = match.group(1)
                     _publish(db, hub, account_id, "log", text[:1000], level="info")
                     continue
                 event = record.get("event", "log")
@@ -107,7 +113,10 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
                 if event == "sync_result":
                     result = payload
                 elif event == "sync_failed":
-                    failure = message
+                    # 由 _finalize 统一记录一次失败，保留 Worker 的诊断信息。
+                    failure = message or "课程同步失败"
+                    failure_payload = payload
+                    continue
                 _publish(db, hub, account_id, event, message,
                          level=record.get("level", "info"), payload=payload)
         except Exception:
@@ -115,7 +124,9 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
         finally:
             code = wait_exit(process)
             try:
-                _finalize(db, hub, account_id, result, failure, code)
+                if code and not failure and missing_module:
+                    failure = f"课程同步缺少 Python 模块 {missing_module}，请在「设置 → 环境自检」检查运行依赖"
+                _finalize(db, hub, account_id, result, failure, code, failure_payload)
             finally:
                 with _lock:
                     if _running.get(account_id) is reservation:
@@ -128,7 +139,7 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
     return {"started": True, "reason": ""}
 
 
-def _finalize(db, hub, account_id: str, result, failure, exit_code: int):
+def _finalize(db, hub, account_id: str, result, failure, exit_code: int, failure_payload=None):
     if exit_code == 0 and not failure and isinstance(result, dict) and isinstance(result.get("courses"), list):
         courses = result["courses"]
         db.replace_courses(account_id, courses)
@@ -142,7 +153,7 @@ def _finalize(db, hub, account_id: str, result, failure, exit_code: int):
     accounts.mark_sync(account_id, False, error=message)
     if failure and "登录" in str(message):
         accounts.mark_login(account_id, False, error=message)
-    _publish(db, hub, account_id, "sync_failed", message, level="error")
+    _publish(db, hub, account_id, "sync_failed", message, level="error", payload=failure_payload)
 
 
 def _publish(db, hub: events.EventHub, account_id: str, event: str, message: str,

@@ -3,7 +3,17 @@ const { EventEmitter } = require("node:events");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const { selectLoopbackPort, startBackend, stopBackend } = require("../src/server-manager.cjs");
+const { developmentPython, selectLoopbackPort, startBackend, stopBackend } = require("../src/server-manager.cjs");
+
+test("development backend prefers explicit Python, then the project venv, then PATH", (t) => {
+  const fs = require("node:fs");
+  const root = path.resolve("example-app");
+  const venv = path.join(root, ".venv", "Scripts", "python.exe");
+  t.mock.method(fs, "existsSync", (file) => file === venv);
+  assert.equal(developmentPython(root, "custom.exe"), "custom.exe");
+  assert.equal(developmentPython(root, ""), venv);
+  assert.equal(developmentPython(path.join(root, "other"), ""), "python.exe");
+});
 
 function fakeChildProcess() {
   const child = new EventEmitter();

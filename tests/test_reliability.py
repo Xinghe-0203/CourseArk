@@ -249,6 +249,30 @@ def test_sync_failure_is_persisted_as_event(sandbox):
         db.close()
 
 
+@pytest.mark.parametrize("output,reason", [
+    ("ModuleNotFoundError: No module named 'loguru'", "缺少 Python 模块 loguru"),
+    ('{"event":"sync_failed","message":"同步超时","payload":{"code":408}}', "同步超时"),
+])
+def test_sync_failure_reports_one_actionable_error(sandbox, monkeypatch, output, reason):
+    from app import accounts, sync_service
+    from app.database import Database
+    from app.events import EventHub
+
+    account = accounts.create_account('13800004455', 'test-password')
+    process = SessionProcess(output.encode(), code=1)
+    monkeypatch.setattr(sync_service, 'spawn', lambda *args: process)
+    db = Database()
+    try:
+        sync_service.sync_account(db, EventHub(), account['id'], blocking=True)
+        errors = db.list_events("0", event="sync_failed")
+        assert len(errors) == 1
+        assert reason in errors[0]["message"]
+        if output.startswith("{"):
+            assert json.loads(errors[0]["payload_json"]) == {"code": 408}
+    finally:
+        db.close()
+
+
 def test_sync_nonzero_exit_keeps_previous_course_cache(sandbox):
     from app import accounts, sync_service
     from app.database import Database

@@ -4,7 +4,7 @@ const { randomBytes } = require("node:crypto");
 const { app, BrowserWindow, dialog, shell, session } = require("electron");
 
 const { isInternalNavigation, externalHttpUrl } = require("./navigation-policy.cjs");
-const { selectLoopbackPort, startBackend, stopBackend } = require("./server-manager.cjs");
+const { developmentPython, selectLoopbackPort, startBackend, stopBackend } = require("./server-manager.cjs");
 
 // Keep the legacy app name so existing user data remains in %APPDATA%\AutoCxWebUI.
 app.setName("AutoCxWebUI");
@@ -67,10 +67,8 @@ function runtimePaths() {
       pythonPath: path.join(process.resourcesPath, "python", "python.exe"),
     };
   }
-  return {
-    appRoot: path.resolve(__dirname, "..", ".."),
-    pythonPath: process.env.AUTOCXWEBUI_PYTHON || "python.exe",
-  };
+  const appRoot = path.resolve(__dirname, "..", "..");
+  return { appRoot, pythonPath: developmentPython(appRoot) };
 }
 
 function configureNavigation(window, baseUrl) {

@@ -1,9 +1,17 @@
 const { execFile, spawn } = require("node:child_process");
+const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 
 const OUTPUT_LIMIT = 16 * 1024;
 const HEALTH_POLL_MS = 250;
+
+// 开发版与网页版共用项目依赖，避免系统 Python 能启动 API 却缺少 Worker 依赖。
+function developmentPython(appRoot, override = process.env.AUTOCXWEBUI_PYTHON) {
+  if (override) return override;
+  const local = path.join(appRoot, ".venv", "Scripts", "python.exe");
+  return fs.existsSync(local) ? local : "python.exe";
+}
 
 function selectLoopbackPort() {
   return new Promise((resolve, reject) => {
@@ -191,4 +199,4 @@ async function stopBackend({
   await waitForExit(child, 2000);
 }
 
-module.exports = { selectLoopbackPort, startBackend, stopBackend };
+module.exports = { developmentPython, selectLoopbackPort, startBackend, stopBackend };

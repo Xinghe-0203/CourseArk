@@ -218,6 +218,7 @@ export const api = {
       id: string,
       params: {
         after_id?: number;
+          before_id?: number;
         limit?: number;
         level?: string;
         stage?: string;

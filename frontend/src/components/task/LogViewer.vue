@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { onUnmounted, ref, watch } from "vue";
 import { Download, Loader, RefreshCw, Search } from "lucide-vue-next";
 import { api, describeError } from "../../api";
 import { appendEventPage } from "../../live";
@@ -17,11 +17,14 @@ const level = ref("all");
 const stage = ref("all");
 const keyword = ref("");
 const loading = ref(false);
-const loadingOlder = ref(false);
+const beforeId = ref(0);
+const readingHistory = ref(false);
 const error = ref("");
 const expanded = ref<Record<number, boolean>>({});
 
+let requestId = 0;
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
+let liveTimer: ReturnType<typeof setTimeout> | undefined;
 
 const stages = [
   { value: "all", label: "全部阶段" },
@@ -33,6 +36,7 @@ const stages = [
   { value: "homework", label: "作业" },
   { value: "progress", label: "学习访问" },
   { value: "download", label: "下载" },
+  { value: "log", label: "运行日志" },
   { value: "control", label: "控制" },
   { value: "finish", label: "收尾" },
 ];
@@ -58,67 +62,68 @@ function isRaw(event: TaskEvent): boolean {
   return event.event === "log" && (!event.narrative || !event.narrative.title);
 }
 
-async function loadLatest() {
+async function loadPage(older = false) {
+  if (older && (loading.value || !beforeId.value)) return;
+  const id = ++requestId;
   loading.value = true;
   error.value = "";
   try {
-    const params: Record<string, unknown> = { limit: 200, latest: true };
-    if (level.value !== "all") params.level = level.value;
-    if (stage.value !== "all") params.stage = stage.value;
-    if (keyword.value.trim()) params.q = keyword.value.trim();
-    const data = await api.tasks.events(props.taskId, params);
-    events.value = data.items;
-  } catch (exc) {
-    error.value = describeError(exc);
-  } finally {
-    loading.value = false;
-  }
-}
-
-async function loadOlder() {
-  if (loadingOlder.value || !events.value.length) return;
-  loadingOlder.value = true;
-  try {
-    const oldest = events.value[0]!;
     const data = await api.tasks.events(props.taskId, {
       limit: 200,
-      until: oldest.ts - 0.000001,
+      latest: true,
+      before_id: older ? beforeId.value : undefined,
       level: level.value !== "all" ? level.value : undefined,
       stage: stage.value !== "all" ? stage.value : undefined,
       q: keyword.value.trim() || undefined,
     });
-    events.value = appendEventPage(data.items, events.value);
+    if (id !== requestId) return;
+    events.value = older ? appendEventPage(data.items, events.value) : data.items;
+    beforeId.value = data.next_before_id;
+    readingHistory.value = older;
   } catch (exc) {
-    toast.error(describeError(exc));
+    if (id !== requestId) return;
+    if (older) toast.error(describeError(exc));
+    else error.value = describeError(exc);
   } finally {
-    loadingOlder.value = false;
+    if (id === requestId) loading.value = false;
   }
 }
 
 function refresh() {
-  void loadLatest();
+  clearTimeout(searchTimer);
+  clearTimeout(liveTimer);
+  liveTimer = undefined;
+  void loadPage();
 }
 
-onMounted(() => {
-  void loadLatest();
+watch([() => props.taskId, level, stage, keyword], (current, previous) => {
+  // 筛选变化立即作废旧请求和游标，避免跨条件合并历史记录。
+  requestId++;
+  beforeId.value = 0;
+  events.value = [];
+  expanded.value = {};
+  loading.value = true;
+  clearTimeout(searchTimer);
+  readingHistory.value = false;
+  error.value = "";
+  if (previous?.length && current[3] !== previous[3]) searchTimer = setTimeout(refresh, 300);
+  else refresh();
+}, { immediate: true });
+
+watch(() => state.eventRevision, () => {
+  // 批量事件合并刷新。阅读历史时保留当前页，手动刷新回到最新记录。
+  if (liveTimer || readingHistory.value || level.value !== "all" || stage.value !== "all" || keyword.value.trim()) return;
+  liveTimer = setTimeout(() => {
+    liveTimer = undefined;
+    if (!readingHistory.value && !loading.value) void loadPage();
+  }, 500);
 });
 
-watch(
-  () => state.eventRevision,
-  () => {
-    // 新事件到达时只在用户停在默认视图时自动刷新，避免打断正在翻日志的人
-    if (level.value === "all" && stage.value === "all" && !keyword.value.trim()) refresh();
-  },
-);
-
-watch([level, stage], () => refresh());
-
-function onSearch() {
-  if (searchTimer) clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => refresh(), 350);
-}
-
-const hasOlder = computed(() => events.value.length >= 200);
+onUnmounted(() => {
+  requestId++;
+  clearTimeout(searchTimer);
+  clearTimeout(liveTimer);
+});
 
 function toggleDetail(id: number) {
   expanded.value[id] = !expanded.value[id];
@@ -142,10 +147,12 @@ function toggleDetail(id: number) {
           class="input sm"
           type="search"
           placeholder="搜索日志内容"
-          @input="onSearch"
         />
       </div>
-      <button class="icon-btn" title="刷新" aria-label="刷新日志" @click="refresh">
+      <button v-if="readingHistory" class="btn sm secondary" @click="refresh">
+        <RefreshCw :size="14" />返回最新日志
+      </button>
+      <button v-else class="icon-btn" title="刷新" aria-label="刷新日志" @click="refresh">
         <RefreshCw :size="15" :class="{ spin: loading }" />
       </button>
       <a class="btn sm secondary" :href="api.tasks.logsUrl(taskId)" download>
@@ -163,7 +170,7 @@ function toggleDetail(id: number) {
     </div>
 
     <EmptyState
-      v-else-if="!events.length"
+      v-else-if="!error && !events.length"
       title="没有匹配的日志"
       hint="换一个级别或阶段，或清空搜索词试试。"
     >
@@ -171,8 +178,8 @@ function toggleDetail(id: number) {
     </EmptyState>
 
     <div v-else class="log-list">
-      <button v-if="hasOlder" class="btn sm quiet block" :disabled="loadingOlder" @click="loadOlder">
-        <Loader v-if="loadingOlder" :size="13" class="spin" />{{ loadingOlder ? "加载中…" : "加载更早的日志" }}
+      <button v-if="beforeId" class="btn sm quiet block" :disabled="loading" @click="loadPage(true)">
+        <Loader v-if="loading" :size="13" class="spin" />{{ loading ? "加载中…" : "加载更早的日志" }}
       </button>
       <div
         v-for="event in events"
@@ -184,7 +191,7 @@ function toggleDetail(id: number) {
         <span class="log-dot" aria-hidden="true" />
         <div class="log-copy">
           <div class="log-title">
-            <span>{{ title(event) }}</span>
+            <span :class="{ 'raw-message': isRaw(event) }">{{ title(event) }}</span>
             <StatusPill
               v-if="event.level === 'warning' || event.level === 'error'"
               :tone="event.level === 'error' ? 'danger' : 'warning'"
@@ -200,7 +207,6 @@ function toggleDetail(id: number) {
             </button>
           </div>
           <div v-if="detailLine(event)" class="log-detail">{{ detailLine(event) }}</div>
-          <pre v-if="isRaw(event)" class="log-raw">{{ event.message }}</pre>
           <pre v-if="expanded[event.id]" class="log-raw">{{ JSON.stringify(event.payload, null, 2) }}</pre>
         </div>
         <span v-if="event.stage" class="log-stage tiny muted">{{ event.stage }}</span>
@@ -218,10 +224,11 @@ function toggleDetail(id: number) {
 }
 .log-row {
   display: grid;
-  grid-template-columns: 62px 10px minmax(0, 1fr) auto;
+  grid-template-columns: 68px 8px minmax(0, 1fr) auto;
   align-items: start;
-  gap: 8px;
-  padding: 5px 6px;
+  gap: 9px;
+  padding: 10px;
+  border-bottom: 1px solid var(--border);
   border-radius: var(--r-sm);
   font-size: var(--fs-sm);
 }
@@ -254,16 +261,23 @@ function toggleDetail(id: number) {
 }
 .log-title {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 8px;
   color: var(--text);
   line-height: 1.45;
 }
 .log-detail {
+  overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: var(--fs-xs);
   line-height: 1.5;
   margin-top: 1px;
+}
+.raw-message {
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
 }
 .log-raw {
   margin: 4px 0 0;
@@ -281,5 +295,11 @@ function toggleDetail(id: number) {
 }
 .log-stage {
   padding-top: 2px;
+}
+@media (max-width: 640px) {
+  .toolbar .input-search { flex: 1 1 100%; }
+  .log-row { grid-template-columns: 68px 8px minmax(0, 1fr); }
+  .log-stage { grid-area: 1 / 3; }
+  .log-copy { grid-column: 1 / -1; }
 }
 </style>

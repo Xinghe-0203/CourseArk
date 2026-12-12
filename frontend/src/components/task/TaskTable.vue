@@ -112,7 +112,7 @@ function etaText(task: Task): string {
             <ProgressBar
               v-if="task.progress?.percent !== null && task.progress?.percent !== undefined"
               :percent="progressPercent(task)"
-              :tone="task.status === 'failed' ? 'danger' : task.status === 'running' ? 'accent' : 'muted'"
+              :tone="task.status === 'failed' ? 'danger' : task.status === 'paused' ? 'warning' : task.status === 'running' ? 'accent' : 'muted'"
               thin
             />
             <div class="cell-sub">

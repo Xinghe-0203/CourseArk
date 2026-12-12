@@ -124,6 +124,35 @@ def test_task_events_endpoint_cursor_and_filters(app_client):
     assert missing.status_code == 404
 
 
+def test_log_history_pages_have_no_gaps_or_duplicates(app_client):
+    """倒序翻页时有相同时间戳、其他级别、并发新日志也要连续。"""
+    from app.main import db
+
+    task = "log-history"
+    _seed_task(db, task)
+    stamp = time.time()
+    expected = []
+    for i in range(12):
+        expected.append(db.add_event(task, "acc", "log", f"超时 {i}",
+                                     level="warning", stage="video", ts=stamp))
+        db.add_event(task, "acc", "log", "超时", level="info", stage="video", ts=stamp)
+        db.add_event(task, "acc", "log", "超时", level="warning", stage="login", ts=stamp)
+        db.add_event(task, "acc", "log", "跳过", level="warning", stage="video", ts=stamp)
+
+    url = f"/api/tasks/{task}/events"
+    params = dict(latest=True, limit=4, stage="video", level="problem", q="超时")
+    for page in range(3):
+        data = app_client.get(url, params=params).json()
+        ids = [item["id"] for item in data["items"]]
+        end = len(expected) - page * 4
+        assert ids == expected[end - 4:end]
+        assert data["next_before_id"] == (ids[0] if page < 2 else 0)
+        params["before_id"] = data["next_before_id"]
+        db.add_event(task, "acc", "log", "超时 新", level="warning", stage="video", ts=stamp)
+
+    assert app_client.get(url, params={"before_id": -1}).status_code == 422
+
+
 # ---------------- overview level=problem ----------------
 
 def test_overview_problem_level_returns_only_warnings(app_client):

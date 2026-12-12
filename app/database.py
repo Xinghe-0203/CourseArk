@@ -684,9 +684,12 @@ class Database:
                     level: str = None, event: str = None, latest: bool = False,
                     business: bool = False, stage: str = None,
                     since: float = 0, until: float = 0,
-                    q: str = None) -> list:
+                    q: str = None, before_id: int = 0) -> list:
         clauses = ["task_id = ?", "id > ?"]
         params = [task_id, int(after_id or 0)]
+        if before_id:
+            clauses.append("id < ?")
+            params.append(int(before_id))
         if level and level != "all":
             if level == "problem":
                 clauses.append("level IN ('warning', 'error')")

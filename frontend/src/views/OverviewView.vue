@@ -387,7 +387,7 @@ const chartMax = computed(() => Math.max(0, ...todayRows.value.map((row) => row.
             v-for="event in overview!.recent_events.slice(0, 10)"
             :key="event.id"
             class="event-row"
-            @click="event.task_id && openTaskDetail(event.task_id)"
+            @click="event.task_id === '0' ? navigate('accounts') : event.task_id && openTaskDetail(event.task_id)"
           >
             <span class="event-time tiny mono">{{ fromNow(event.ts) }}</span>
             <StatusPill

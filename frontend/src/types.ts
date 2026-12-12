@@ -314,6 +314,7 @@ export interface RunCreated {
 export interface EventsResponse {
   items: TaskEvent[];
   next_after_id: number;
+  next_before_id: number;
 }
 
 export interface ControlResult {
