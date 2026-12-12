@@ -1,0 +1,4 @@
+# Keep Vite's HTML and Vue scoped style IDs stable on Windows and Unix.
+frontend/index.html text eol=lf
+frontend/src/**/*.vue text eol=lf
+webui_static/vue/** text eol=lf

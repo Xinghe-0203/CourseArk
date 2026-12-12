@@ -41,6 +41,8 @@
   - 任务完成/失败：页面在后台时发**本机系统通知**（Notification API，默认开启，可在设置关闭）；页面在前台只对失败/停止给出提示。
   - 视图自动刷新：SSE 合并 500ms + 10 秒心跳；页面隐藏时断开事件流，回前台增量续传（游标存在 sessionStorage）。
 
+- **总览图表**采用环形指标和横向条形图，区分暂无数据与实际为零。手机端优先显示需要处理的事项。
+
 ### 二、任务管理补齐
 
 - **失败原因具体到任务点**：Worker 的 `work_result` 现在统一携带 `detail`（`cli_copy/core/runtime.py` 在 `emit` 处兜底补齐），Web 进程把「哪些任务点没完成、为什么」汇成一句话：`storage.work.units` 的 `detail` → `work_progress.failure_summary`。
@@ -90,6 +92,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| GET | `/api/tasks/{id}/events` | `latest=true` 时使用 `before_id` 和响应中的 `next_before_id` 向前翻页 |
 | POST | `/api/tasks/control` | 批量暂停/继续/停止/重新执行（id 列表或筛选条件） |
 | POST | `/api/tasks/cleanup` | 清理历史（preview 先统计；只碰终态） |
 | DELETE | `/api/tasks/{id}` | 删除终态任务（事件与残留文件一并清理） |
@@ -137,9 +140,13 @@
 
 28. **重新执行后旧任务的错误记录还留在列表里**（用户反馈）：失败/停止的任务点「重新执行」只是新建一条 pending 任务，旧任务仍占着「需处理」列表与历史，失败原因、未完成任务点和日志一直留着。现在单任务「重新执行 / 已结束任务继续」在新任务创建成功后自动删除旧任务（含事件、未完成项、日志、逐题记录）；批量重新执行同样清理被替换的旧任务。删除失败时只提示、不挡住新任务；详情仍自动切到新任务。
 
+29. **历史日志翻页遗漏**。按事件 ID 连续读取较早记录，同一时间戳下的多条日志也能完整显示。阅读历史时保留已加载内容，点击「返回最新日志」恢复更新。
+30. **桌面开发版同步失败**。默认优先使用项目虚拟环境，缺少 Python 模块时给出具体名称和自检入口。同步失败只记录一次，点击总览中的同步告警会打开账号页。
+
 ### 六、测试与验收（本机实测）
 
-- 后端：`pytest tests cli_copy/tests -q` → **683 passed, 2 skipped**（基线 598；新增 `tests/test_v3_backend.py`、`tests/test_v3_tasks.py` 及网络/计数相关用例）。
+- 后端：`pytest tests cli_copy/tests -q` → **686 passed, 2 skipped**（基线 598；新增 `tests/test_v3_backend.py`、`tests/test_v3_tasks.py` 及网络/计数相关用例）。
+- 桌面端通过 9 项单元测试。
 - 前端：`vitest run` → **43 passed**；`vue-tsc --noEmit` 通过；`vite build` 通过（产物入库 `webui_static/vue/`）。
 - 界面验收：`python tools/vue_check.py` → **24/24 通过**（含明/暗主题截图与「执行记录 / 任务点页签」断言，输出 `docs/vue-validation/`）。
 - 进程链路：`python tools/smoke_test.py --mock` → **53/53 通过**。
