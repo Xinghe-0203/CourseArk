@@ -3,9 +3,15 @@
 from fastapi import APIRouter, Body, HTTPException
 
 from .. import accounts, catalog_service, sync_service
+from ..errors import ApiError
+from ..task_model import COURSE_FEATURES
 from .. import main
 
 router = APIRouter()
+
+
+_RECOVER_ACTION = ("请在「账号」页点击「从备份恢复」；或手动把 data/accounts.json.bak 复制为 "
+                   "accounts.json 后重启本机服务")
 
 
 @router.get("/api/accounts")
@@ -18,7 +24,22 @@ def list_accounts():
         item["session"] = {**main.sessions.status(item["id"]),
                            "fetching": main.sessions.is_fetching(item["id"]),
                            "last_result": main.sessions.last_result(item["id"])}
-    return {"items": items}
+    payload = {"items": items}
+    # 账号文件损坏：列表为空并不是「还没有账号」，必须把原因和恢复方式一起带回去
+    status = accounts.storage_status()
+    if not status["ok"]:
+        payload["storage"] = status
+    return payload
+
+
+@router.post("/api/accounts/recover")
+def recover_accounts_file():
+    """账号文件损坏时，用最近的完好备份恢复（损坏文件另存保留）。"""
+    try:
+        return accounts.recover_from_backup()
+    except accounts.AccountsFileError as exc:
+        raise ApiError(409, str(exc), code="accounts_backup_missing",
+                       action="请手动修复 data/accounts.json 后重启本机服务")
 
 
 @router.post("/api/accounts", status_code=201)
@@ -28,6 +49,8 @@ def create_account(payload: main.AccountCreate):
                                        payload.label, payload.enabled)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except accounts.AccountsFileError as exc:
+        raise ApiError(503, str(exc), code="accounts_file_corrupt", action=_RECOVER_ACTION)
 
 
 @router.patch("/api/accounts/{account_id}")
@@ -41,13 +64,19 @@ def update_account(account_id: str, payload: main.AccountUpdate):
         raise HTTPException(status_code=404, detail="账号不存在")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except accounts.AccountsFileError as exc:
+        raise ApiError(503, str(exc), code="accounts_file_corrupt", action=_RECOVER_ACTION)
 
 
 @router.delete("/api/accounts/{account_id}")
 def delete_account(account_id: str):
     if sync_service.is_syncing(account_id):
         raise HTTPException(status_code=409, detail="该账号正在同步，无法删除")
-    if not accounts.delete_account(account_id):
+    try:
+        removed = accounts.delete_account(account_id)
+    except accounts.AccountsFileError as exc:
+        raise ApiError(503, str(exc), code="accounts_file_corrupt", action=_RECOVER_ACTION)
+    if not removed:
         raise HTTPException(status_code=404, detail="账号不存在")
     return {"ok": True}
 
@@ -58,6 +87,10 @@ def sync_account(account_id: str):
         result = sync_service.sync_account(main.db, main.hub, account_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="账号不存在")
+    except RuntimeError as exc:
+        # 子进程拉不起来（解释器/脚本缺失、被安全软件拦截）：服务暂时不可用，不是请求有误
+        raise ApiError(503, str(exc), code="sync_unavailable",
+                       action="请到「设置 → 环境自检」查看运行环境后重试")
     if not result["started"]:
         raise HTTPException(status_code=409, detail=result["reason"])
     return result
@@ -128,6 +161,9 @@ def session_fetch(account_id: str):
         result = main.sessions.fetch(account_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="账号不存在")
+    except RuntimeError as exc:
+        raise ApiError(503, str(exc), code="session_unavailable",
+                       action="请稍后重试；若持续出现，请到「设置 → 环境自检」查看运行环境")
     if not result["started"]:
         raise HTTPException(status_code=409, detail=result["reason"])
     return result
@@ -223,16 +259,24 @@ def course_catalog(account_id: str, course_id: str, kind: str = "work",
 
 # ---------------- 账号级任务批量控制 ----------------
 
+_ACCOUNT_CONTROL = {
+    'pause': 'running,starting,logging_in,loading_courses',
+    'resume': 'paused',
+    'stop': 'pending,starting,logging_in,loading_courses,running,pausing,paused,stopping',
+}
+
+
 @router.post('/api/accounts/{account_id}/tasks/{operation}')
 def account_task_control(account_id: str, operation: str):
+    """对该账号在课程页管理的全部任务（课程任务点 / 独立作业 / 独立考试）批量下达指令。"""
     if not accounts.get_account(account_id):
         raise HTTPException(status_code=404, detail='账号不存在')
+    if operation not in _ACCOUNT_CONTROL:
+        raise ApiError(400, '批量指令仅支持暂停、继续和停止', code="invalid_operation",
+                       action="请在任务页使用「重新执行」来重跑已结束的任务")
     db = main.db
-    allowed = {'pause': 'running,starting,logging_in,loading_courses',
-               'resume': 'paused', 'stop': 'pending,starting,logging_in,loading_courses,running,pausing,paused'}
-    if operation not in allowed:
-        raise HTTPException(status_code=400, detail='批量指令仅支持暂停、继续和停止')
-    filters = {'account_id': account_id, 'feature': 'course_all,independent_homework', 'status': allowed[operation]}
+    filters = {'account_id': account_id, 'feature': ','.join(COURSE_FEATURES),
+               'status': _ACCOUNT_CONTROL[operation]}
     targets, offset = [], 0
     while True:
         rows = db.list_tasks(filters, limit=500, offset=offset)
@@ -240,13 +284,7 @@ def account_task_control(account_id: str, operation: str):
         if len(rows) < 500:
             break
         offset += len(rows)
-    accepted, changed = 0, []
-    command = getattr(main.manager, operation)
-    for task_id in targets:
-        try:
-            command(task_id)
-            accepted += 1
-        except (ValueError, KeyError):
-            changed.append(task_id)
-    return {'account_id': account_id, 'operation': operation, 'accepted': accepted,
-            'changed': len(changed), 'total': len(targets)}
+    result = main.manager.control_many(targets, operation)
+    # changed 是历史字段名，实际含义是「没有接受指令的任务数」（界面与测试都在用）
+    return {'account_id': account_id, 'operation': operation, 'accepted': result['accepted'],
+            'changed': result['rejected'], 'total': result['total'], 'items': result['items']}

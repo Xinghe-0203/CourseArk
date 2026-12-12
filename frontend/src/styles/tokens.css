@@ -1,104 +1,132 @@
-/* 课舟 CourseArk — 视觉基底：冷灰纸面 + 仪器墨蓝 + 交通灯状态色 */
+/* 以留白和分隔线区分层级，强调色用于进度、焦点和状态。 */
 :root {
   color-scheme: light;
+  --bg: #fff;
+  --surface: #fff;
+  --surface-muted: #f8f9fb;
+  --surface-hover: #f4f5f6;
+  --surface-sunken: #edeff1;
+  --border: #e3e7ed;
+  --border-strong: #d6d9dd;
+  --overlay: rgb(255 255 255 / 94%);
+  --scrim: rgb(8 10 14 / 27%);
+  --blur: blur(18px);
 
-  /* 墨色与中性面：正文/次要/弱化三档对比度分别为 15:1 / 9:1 / 5.2:1，
-     弱化色不再低到看不清（旧 --faint #98a2ad 在白底上只有 3.2:1）。 */
-  --ink: #15191f;
-  --ink2: #39424d;
-  --mute: #5d6874;
-  --faint: #77828e;
-  --paper: #eef1f4;
-  --surface: #ffffff;
-  --surface2: #f6f8fa;
-  --surface3: #eceff3;
-  --line: #dde2e8;
-  --line2: #c6ced7;
+  --text: #161d29;
+  --text-secondary: #404b5c;
+  --text-muted: #646f7f;
 
-  /* 结构色：只在选择、进度与品牌出现 */
-  --navy: #123a5e;
-  --navy2: #1c5586;
-  --navy-soft: #e5edf5;
-  --navy-deep: #0e3152;
-  --primary-contrast: #f4f8fb;
+  --accent: #3978d5;
+  --accent-strong: #225eb3;
+  --accent-soft: #ebf3fe;
+  --accent-ink: #245fb1;
+  --action: #306ac1;
+  --teal: #159885;
+  --amber: #d5963c;
+  --violet: #8864c7;
+  --danger: #d3393e;
+  --danger-soft: #fef3f3;
+  --danger-ink: #b3252c;
+  --warning: #c37a0d;
+  --warning-soft: #fff8ec;
+  --warning-ink: #96580a;
+  --success: #169866;
+  --success-soft: #ecf8f2;
+  --success-ink: #0c754c;
+  --info: #536aa5;
+  --info-soft: #eff3fb;
+  --info-ink: #465e91;
 
-  /* 状态色：只表达状态，不做装饰 */
-  --ok: #1a7a52;
-  --ok-soft: #e8f2ec;
-  --ok-line: #b9d9c8;
-  --ok-ink: #14563c;
-  --warn: #96620f;
-  --warn-soft: #f7efdc;
-  --warn-line: #e3d0a6;
-  --warn-ink: #6b4606;
-  --danger: #b23a2f;
-  --danger-soft: #f9eae8;
-  --danger-line: #e5c1bc;
-  --danger-ink: #7c2a22;
-  --info: #2a5f9e;
-  --info-soft: #e9f0f7;
-  --info-line: #c2d3e4;
-  --info-ink: #1e4a7c;
+  --shadow-sm: 0 1px 2px rgb(16 18 22 / 4%);
+  --shadow-md: 0 3px 7px rgb(12 16 23 / 4%), 0 10px 28px rgb(12 16 23 / 10%);
+  --shadow-lg: 0 4px 16px rgb(12 16 23 / 6%), 0 20px 76px rgb(12 16 23 / 17%);
 
-  /* 几何 */
-  --r1: 3px;
-  --r2: 5px;
-  --r3: 7px;
-  --r4: 10px;
-  --r-pill: 999px;
-  --rail: 212px;
-  --topbar: 52px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-2xl: 30px;
 
-  /* 间距刻度：4 的倍数，页面只用这几档 */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
   --sp-4: 16px;
   --sp-5: 20px;
-  --sp-6: 28px;
+  --sp-6: 24px;
+  --sp-8: 32px;
 
-  /* 字号刻度：正文 13，说明 12，元信息 11，标题 15/17 */
-  --fs-meta: 11px;
-  --fs-small: 12px;
-  --fs-body: 13px;
-  --fs-title: 15px;
-  --fs-display: 26px;
+  --r-sm: 8px;
+  --r-md: 11px;
+  --r-lg: 17px;
+  --r-xl: 21px;
+  --r-pill: 999px;
+  --gutter: clamp(24px, 3vw, 52px);
+  --panel-pad: clamp(16px, 1.55vw, 24px);
+  --panel-gap: clamp(16px, 1.6vw, 26px);
+  --content-w: 1440px;
+  --sidebar-w: clamp(206px, 16.5vw, 250px);
+  --topbar-h: clamp(98px, 8vw, 120px);
 
-  /* 控件高度：按钮与输入框共用同一把尺，同排控件不会再高低不齐 */
-  --h-control: 28px;
-  --h-control-sm: 24px;
-  --h-input: 30px;
+  --z-runningbar: 30;
+  --z-sidebar: 40;
+  --z-topbar: 40;
+  --z-modal: 80;
+  --z-toast: 90;
 
-  /* 层级 */
-  --z-sticky: 10;
-  --z-overlay: 40;
-  --z-float: 45;
-  --z-popover: 50;
-  --z-toast: 60;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable",
+    "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "SFMono-Regular", "Cascadia Mono", Consolas, monospace;
+}
 
-  /* 派生色：状态色与中性面的透明变体，避免组件里散落 rgba 字面量 */
-  --ok-glow: rgba(26, 122, 82, 0.4);
-  --ok-glow-soft: rgba(26, 122, 82, 0.12);
-  --warn-glow-soft: rgba(150, 98, 15, 0.14);
-  --scrim: rgba(18, 24, 32, 0.42);
-  --scroll-thumb: #c3cbd3;
-  --scroll-thumb-active: #a7b2bd;
-  --topbar-bg: rgba(255, 255, 255, 0.88);
-  --toast-bg: #1b2027;
-  --toast-ink: #f2f5f8;
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101113;
+  --surface: #161719;
+  --surface-muted: #1c1d20;
+  --surface-hover: #232428;
+  --surface-sunken: #2b2d31;
+  --border: #2e3035;
+  --border-strong: #44464c;
+  --overlay: rgb(24 25 28 / 94%);
+  --scrim: rgb(0 0 0 / 55%);
+  --text: #f4f5f6;
+  --text-secondary: #c8cbcf;
+  --text-muted: #a0a4ab;
 
-  /* 深度：只有三层——卡片贴纸、悬浮、弹窗 */
-  --shadow-1: 0 1px 2px rgba(16, 24, 32, 0.05);
-  --shadow-2: 0 2px 8px rgba(16, 24, 32, 0.08);
-  --shadow-3: 0 18px 44px rgba(16, 24, 32, 0.22);
-  --focus-ring: 0 0 0 3px rgba(28, 85, 134, 0.2);
+  --accent: #55a8ff;
+  --accent-strong: #2785e9;
+  --accent-soft: #162d44;
+  --accent-ink: #86bfff;
+  --action: #306ac1;
+  --teal: #48c7b2;
+  --amber: #e3af60;
+  --violet: #b399ec;
+  --danger: #ed6266;
+  --danger-soft: #392125;
+  --danger-ink: #ff969a;
+  --warning: #e7a84c;
+  --warning-soft: #372a19;
+  --warning-ink: #efba75;
+  --success: #40bd85;
+  --success-soft: #142f25;
+  --success-ink: #6adca8;
+  --info: #a0a6b0;
+  --info-soft: #252931;
+  --info-ink: #c1c7d1;
 
-  /* 字体角色 */
-  --font-body: "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "Segoe UI", system-ui, sans-serif;
-  --font-num: "Bahnschrift", "DIN Alternate", "Segoe UI", ui-monospace, monospace;
-  --font-mono: Consolas, "Cascadia Mono", ui-monospace, monospace;
+  --shadow-sm: 0 6px 24px rgb(0 0 0 / 14%);
+  --shadow-md: 0 8px 28px rgb(0 0 0 / 26%);
+  --shadow-lg: 0 24px 72px rgb(0 0 0 / 48%);
+}
 
-  /* 旧变量别名：仅保留模板内联 SVG 仍在用的两个；其余已随样式重写移除。 */
-  --fg-subtle: var(--faint);
-  --bg-subtle: var(--surface2);
+@media (max-width: 760px) {
+  :root {
+    --gutter: 14px;
+    --panel-gap: 12px;
+    --panel-pad: 16px;
+    --r-lg: 14px;
+    --topbar-h: 78px;
+  }
 }

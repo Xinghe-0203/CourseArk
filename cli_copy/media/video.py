@@ -42,6 +42,8 @@ class Video(Media):
         self.reportUrl = defaults.get("reportUrl")
         self.dtype = dtype
         self.name = name
+        # 最近一次状态请求的原始错误：上层据此区分网络中断与平台验证
+        self.status_error = ""
 
         # 解析播放速率参数
         other_info = attachment.get("otherInfo") or ""
@@ -54,6 +56,7 @@ class Video(Media):
 
     def get_status(self) -> dict | None:
         """获取视频状态信息（时长、dtoken等）"""
+        self.status_error = ""
         if not self.objectId:
             logger.error("Video get_status: objectId为空")
             return None
@@ -70,9 +73,11 @@ class Video(Media):
                 return None
             return json.loads(status_text)
         except json.JSONDecodeError as e:
-            logger.error(f"视频状态解析失败: {e}")
+            self.status_error = f"视频状态解析失败: {e}"
+            logger.error(self.status_error)
             return None
         except Exception as e:
+            self.status_error = str(e)
             logger.error(f"获取视频状态异常: {e}")
             return None
 

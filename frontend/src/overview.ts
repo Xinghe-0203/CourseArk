@@ -1,41 +1,8 @@
-import { active, statuses } from "./format";
 import type { AccountWorkspace, Overview, Task } from "./types";
 
-// 以任务身份确定课程范围；同步缓存缺失时仍保留正在执行的课程。
-export function executionProfiles(workspaces: AccountWorkspace[]) {
-  return workspaces.flatMap((p) => {
-    const tasks = p.tasks.filter(active);
-    if (!tasks.length) return [];
-    const groups = new Map<
-      string,
-      {
-        name: string;
-        cached?: AccountWorkspace["courses"][number];
-        tasks: typeof tasks;
-      }
-    >();
-    for (const task of tasks) {
-      const key = [task.course_id, task.class_id, task.cpi || ""].join(":");
-      if (!groups.has(key))
-        groups.set(key, {
-          name: task.course_name,
-          cached: p.courses.find(
-            (c) =>
-              c.course_id === task.course_id &&
-              c.class_id === task.class_id &&
-              (!task.cpi || c.cpi === task.cpi),
-          ),
-          tasks: [],
-        });
-      groups.get(key)!.tasks.push(task);
-    }
-    return [{ account: p.account, tasks, courses: [...groups.values()] }];
-  });
-}
-
 /** 汇总单个任务的 work 单元计数。
- *  v2.4.0 起 /api/overview 只回传 stats.work 的 units 与 sealed（不再带
- *  completed/total/failed/blocked 汇总），所以这里以单元状态现算，旧字段存在时优先。 */
+ *  后端视图的 stats.work 可能只带 units 与 sealed（不带汇总），这里以单元状态现算，
+ *  旧字段存在时优先。 */
 export function summarizeWork(task: Pick<Task, "stats">) {
   const work = (task.stats?.work ?? {}) as {
     completed?: number;
@@ -60,19 +27,7 @@ export function summarizeWork(task: Pick<Task, "stats">) {
   };
 }
 
-/** 调度队列一行的等待原因：执行中报活动，其余报状态与未完成单元。 */
-export function queueReason(item: Overview["queue"][number]) {
-  if (item.status === "pending") return "等待空闲执行槽";
-  const work = summarizeWork(item);
-  if (item.status === "paused") {
-    const left = work.total > work.completed ? work.total - work.completed : 0;
-    return left > 0 ? `已暂停 · 剩 ${left} 项待继续` : "已暂停";
-  }
-  const activity = (item.stats?.activity ?? {}) as { name?: string };
-  return activity.name ? `正在${activity.name}` : statuses[item.status] || item.status;
-}
-
-/** /api/overview 的账号与课程数（种子真值 6/18 就来自这里）。 */
+/** /api/overview 的账号与课程数（课程数沿用工作台缓存）。 */
 export function overviewCounts(overview: Overview | null, fallbackWorkspaces: AccountWorkspace[]) {
   if (overview)
     return {
@@ -93,8 +48,24 @@ export function engineTotals(overview: Overview | null, tasks: Task[]) {
       paused: overview.tasks?.paused ?? 0,
       pending: overview.tasks?.pending ?? 0,
     };
-  const running = tasks.filter(active).length;
+  const running = tasks.filter((t) => ["starting", "logging_in", "loading_courses", "running"].includes(t.status)).length;
   const paused = tasks.filter((t) => t.status === "paused").length;
   const pending = tasks.filter((t) => t.status === "pending").length;
   return { running, paused, pending };
+}
+
+/** 「需要处理」的分级计数（侧栏徽标与总览标题用）。 */
+export function attentionCounts(overview: Overview | null) {
+  const items = overview?.attention || [];
+  return {
+    total: items.length,
+    errors: items.filter((item) => item.level === "error").length,
+    warnings: items.filter((item) => item.level === "warning").length,
+  };
+}
+
+/** 图表用 0–100 表示占比。分母为零代表暂无样本，和有效的 0% 区分。 */
+export function metricPercent(part: number, total: number): number | null {
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return null;
+  return Math.max(0, Math.min(100, (part / total) * 100));
 }

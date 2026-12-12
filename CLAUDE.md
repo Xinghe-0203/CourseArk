@@ -50,6 +50,8 @@ Vue 3 / TS ──HTTP + SSE── FastAPI (app/)
 Electron (desktop/) ── 启动随包 Python ── 加载同一套 Vue 页面
 ```
 
+**错误与自检**：`app/errors.py` 提供 `ApiError` 与全局处理器（422 翻译成人话、未捕获异常 → JSON 500 + 引用号，堆栈只写日志）；路由里抛 `ApiError` 即可带上 `code/action/field`。`app/diagnostics.py` 是环境自检（`GET /api/system/diagnostics`），`app/llm_check.py` 是 AI 连接测试（`POST /api/settings/llm/test`，不访问学习通、不回传密钥）。
+
 **进程与职责边界**：`app/main.py` 只做参数校验、持久化、调度与事件推送，**不持有超星 Session，不在请求线程里跑长任务**。真正的登录、抓课、答题都在子进程：
 
 - `worker/runner.py`：单个子任务一个进程。读 `data/tasks/<id>.json` 快照，登录后按 `feature` 分发到 `cli_copy/functions/*`。
@@ -69,20 +71,22 @@ Electron (desktop/) ── 启动随包 Python ── 加载同一套 Vue 页面
 
 **持久化**：`app/database.py` 单连接 + 线程锁 + WAL，表为 `courses` / `course_catalog` / `runs` / `tasks` / `task_events` / `presets` / `settings_meta`。事件写入有批量缓冲（8 条或 2 秒），payload 超长截断，SSE 游标预分配以支持 `Last-Event-ID` 增量重连。
 
-**前端**：`frontend/src/router.ts` 是 vue-router hash 路由（`#/overview`、`#/progress`、`#/tasks`、`#/accounts`、`#/completed`、`#/bank`、`#/settings`、`#/mini`）。`App.vue` 是侧栏 + 顶栏外壳（`#/mini` 例外）。`store.ts` 的 `state` 是唯一共享状态；`overview.ts` / `course.ts` / `mission.ts` / `answers.ts` / `catalog.ts` / `live.ts` 是纯计算模块（都有对应 `*.test.ts`）。样式在 `frontend/src/styles/` 的 tokens / base / shell / windows 四层，`style.css` 只做 `@import`。
+**前端（v3.0.0 整体重写）**：`frontend/src/router.ts` 是 vue-router hash 路由（`#/overview`、`#/courses`、`#/tasks`、`#/accounts`、`#/bank`、`#/settings`、`#/mini`；旧 `#/progress`、`#/completed` 重定向到课程页/任务页）。`App.vue` 是侧栏 + 顶栏 + 贴底运行条外壳（`#/mini` 只渲染监控面板）。`store.ts` 的 `state` 是唯一共享状态（`refresh()` 只拉账号+总览，页面用 `useLiveRefresh` 按 `revision` 对账；`act()` 统一忙碌/提示；`detailTaskId` 控制详情抽屉，`createPrefill` 控制唯一的新建任务对话框）。`api.ts` 的 `ApiError` 带 `status/code/action/field/errors`。纯计算模块 `format.ts` / `live.ts` / `mission.ts` / `course.ts` / `answers.ts` / `catalog.ts` / `overview.ts` / `settingsSchema.ts` 都有单测；服务层 `services/{toast,confirm,modal,theme,notify,events}.ts`。样式四层 `styles/{tokens,base,components,shell}.css`，`style.css` 只做 `@import`；**没有** `windows.css` 与浮动小窗组件了。
 
-**浮层与弹窗层叠**：右上角两个浮窗由 `App.vue` 的 `.float-stack` 容器承载（不要给单个浮窗写 `position: fixed` 坐标，否则会重叠）；进度小窗的开合/最小化必须走 `windows/manager.ts`，不要用组件局部 ref；`ModalShell` 有模块级弹窗栈，只有最顶层响应 Escape 与 Tab 陷阱，新增叠层弹窗不需要额外处理。层级用 `--z-sticky/--z-overlay/--z-float/--z-toast`。
+**浮层与弹窗层叠（v3.0.0）**：`components/ui/ModalShell.vue` 统一居中弹窗与右侧抽屉，注册到 `services/modal.ts` 的**模块级栈**；`App.vue` 监听 Esc 调 `handleEscape()` 只关最上层；主内容在弹窗存在时加 `inert`；Tab 在最上层内循环。提示条由 `components/ui/ToastHost.vue` 承载（带级别与操作按钮），确认框由 `confirm()`（promise + 可选 `requireText`）驱动。层级用 `--z-runningbar/--z-sidebar/--z-topbar/--z-modal/--z-toast`。
 
 **桌面壳**：`desktop/src/main.cjs` 用注册表管理子窗（`windows:open(route, preset)` / `windows:close`），preload 暴露 `coursearkDesktop.openWindow/closeWindow`，浏览器端由 `frontend/src/desktop.ts` 静默降级。桌面数据目录是 `%APPDATA%\AutoCxWebUI`（为兼容旧安装而保留该名字）。**T16 应用内验证窗**：IPC `verify:open(payload)` 开 `persist:cx-<accountId>` 分区窗口注入 Cookie（`GET /accounts/{id}/session/cookies`），用户手动完成平台人机验证后 `webRequest` 被动捕获带 `enc=` 的答题页 URL，经 `verify:captured` 发主窗——主窗渲染端回写 `POST /accounts/{id}/session/cookies` 并预填 NewTask 的考试地址（`state.capturedExamUrl` 一次性消费）。验证窗**不挂 preload、不注脚本、不碰考试页 DOM**（风控红线）；捕获正则与 Cookie 白名单见 `desktop/src/main.cjs` 的 `ANSWER_URL_RE` 与 `app/routes/accounts.py` 的 `_COOKIE_FIELDS`。
 
 ## 改代码时的关键约定
 
 - **前端构建产物入库**：`webui_static/vue/` 已纳入 Git。改完 `frontend/src` 必须 `npm --prefix frontend run build` 并提交生成的文件，否则 `start.bat`/桌面版仍跑旧页面。`start.bat` 也会在检测到源码更新时自动重建。
-- **验收锚点类名不可重命名**：`tools/vue_check.py` 断言依赖 `.execution-account`、`.execution-course`、`.media-live li`、`.execution-dashboard`、`.progress-window`、`.account-menu-item`、`.workspace-account`、`.workspace-course`、`.progress-account`、`.progress-course`、`.completed-row`。改布局先跑 `python tools/vue_check.py`。
+- **验收锚点类名不可重命名**：`tools/vue_check.py` 断言依赖 `.attention-card`（需要处理分级）、`.active-row`（正在执行）、`.rail-item`（账号/设置分组栏）、`.task-chip`（课程最近任务）、`.bulkbar`（批量操作条）、`.drawer`（任务详情）、`.diag-row`（环境自检）、`.feature-card`（新建任务功能卡）、`.mini-task`（迷你监控）。改布局先跑 `python tools/vue_check.py`。
 - **CSS 陷阱**：`button, .button` 带 `line-height:1`（28px 定高按钮），按钮内多行文本会继承导致汉字重叠，已有兜底 `button b/strong/small { line-height:1.45 }`；新增按钮内多行文本要显式写行高。弹窗高度链要求 `.modal-body` 保持 `flex:1 1 auto; min-height:0`，否则 sticky 底栏被裁。
-- **测试隔离**：`tests/conftest.py` 的 `sandbox` fixture 会重定向 `app.paths` 全部路径并重建 `main.db/hub/manager/sessions` 等惰性单例；新增全局资源必须同样可重置，否则测试间会串库。`cli_copy/tests/conftest.py` 重置 `Config._data`。测试与子进程都不得在 `cli_copy/` 里生成 `config.yml`/日志（`AUTOCXWEBUI_DATA_DIR` 已重定向）。
-- **破坏性操作要确认**：停止任务/停止账号/清空缓存/清除登录缓存统一用 `components/ConfirmDialog.vue`（`title/message/hint/confirmText/busy` + `confirm`/`cancel`）；暂停、继续可逆，保持直接执行。
+- **测试隔离**：`tests/conftest.py` 的 `sandbox` fixture 会重定向 `app.paths` 全部路径并重建 `main.db/hub/manager/sessions` 等惰性单例；新增全局资源必须同样可重置，否则测试间会串库。`sandbox` 还会拦截四类 Worker 子进程（`runner/sync_runner/session_runner/catalog_runner`，避免用例停留超过调度一拍时真实登录假账号）——需要验证启动参数的用例自行 patch `subprocess.Popen`。`cli_copy/tests/conftest.py` 重置 `Config._data`。测试与子进程都不得在 `cli_copy/` 里生成 `config.yml`/日志（`AUTOCXWEBUI_DATA_DIR` 已重定向）。
+- **破坏性操作要确认**：停止任务/删除任务/删除账号/清空答题缓存/清除登录缓存统一用 `services/confirm.ts` 的 `await confirm({...})`（`danger`、`requireText` 可选）；暂停、继续可逆，保持直接执行。
 - **`/api/completed` 支持 `status`**：终态过滤在 SQL 侧完成，返回完整视图（`answers_summary`/`outcome`/`duration_seconds`/`exam`），分页语义成立。不要退回「先取 200 条再本地筛」的写法。
+- **任务管理接口（v3.0.0）**：`POST /api/tasks/control`（批量 pause/resume/stop/retry，逐条回执）、`POST /api/tasks/cleanup`（清理历史，preview 先统计，只碰终态）、`DELETE /api/tasks/{id}`（仅终态）、`POST /api/tasks/{id}/schedule`（定时开始/取消）。任务视图新增 `issues`（失败原因）、`queue`（位次与等待原因）、`not_before`、`run_note`、`units`。
+- **设置校验协议**：`PATCH /api/settings` 非法值 → `400 invalid_setting` + `field`；被钳制/恢复默认 → 顶部 `adjustments` 回执（只含本次提交的字段）。只读派生键（`features/source_config/secrets/adjustments/storage.{backend,database,table,backup,host_mode}`）不得写回存储。
 - **平台风控边界**：验证码、`captchaCheck`/`examCheck`、考试码一律不绕过，命中即记录原因并中止，不启动考试计时、不提交答案。核对作业/考试页面解析用只读脚本 `python tools/check_work_page.py ...`（不提交、不调 AI）。
 - **协议细节易错**：作业提交的 `token`/`totalQuestionNum` 在查询串里，`totalQuestionNum` 是 32 位十六进制令牌而非题数；考试列表的 `examEnc` 与课程 `enc`、作业 `enc_work` 不可互换；`tId` 是考试 ID 不是 `paperId`。详见 `docs/architecture.md` 的答题/考试链路。
 - **文档同步**：本仓库习惯是功能变更同时更新 `docs/CHANGELOG.md`（v2.1 起完整历史，含根因与验证数字）、`docs/architecture.md`、必要时 `README.md`。提交信息用中文 Conventional Commits（`feat(ui):`、`fix(api):` 等），正文列出根因、改动与验收结果。

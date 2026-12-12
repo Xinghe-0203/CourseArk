@@ -21,7 +21,8 @@ from core import runtime
 from core.runtime import logger
 
 from core.config import Config
-from core.exceptions import AntispiderException
+from core.exceptions import (AntispiderException, NetworkException,
+                             is_network_error, network_error_message)
 from core.request_client import get as doGet, get_client
 from functions.deal_course import _clean_name
 from media.video import Video, VIDEO_REFERER_VERSION
@@ -75,10 +76,11 @@ class DealVideo:
 
     DEFAULT_THREAD_TIMEOUT = 3600 * 2  # 2小时
 
-    def __init__(self, user, course, log):
+    def __init__(self, user, course, log, ui=None):
         self.user = user
         self.course = course
         self.log = log
+        self.ui = ui
 
     @staticmethod
     def unit_id(video):
@@ -100,8 +102,14 @@ class DealVideo:
             runtime.checkpoint()
             video_status = video.get_status()
             if not video_status:
-                video.last_error = '视频状态读取失败，请检查网络或平台验证'
-                log.error(f"视频'{video.name}'状态获取失败")
+                # 保留原始错误：DNS/网络中断要说清楚，不能笼统写成「检查网络或平台验证」
+                status_error = str(getattr(video, 'status_error', '') or '')
+                if is_network_error(status_error):
+                    video.last_error = network_error_message(status_error)
+                    log.error(f"视频'{video.name}'状态获取失败：{video.last_error}")
+                else:
+                    video.last_error = '视频状态读取失败，请检查网络或平台验证'
+                    log.error(f"视频'{video.name}'状态获取失败")
                 return False
 
             duration = video_status.get('duration')
@@ -252,7 +260,7 @@ class DealVideo:
             log.error(f"视频'{video.name}'因反爬虫验证失败，刷取中断")
             return False
         except Exception as e:
-            video.last_error = f'视频播放异常：{e}'
+            video.last_error = network_error_message(e) if is_network_error(e) else f'视频播放异常：{e}'
             log.error(f"视频'{video.name}'刷取异常: {e}")
             return False
 
@@ -335,28 +343,44 @@ class DealVideo:
             mode = task.get("mode", "instant")
             runtime.emit('work_started', '开始播放', stage='video', payload={
                 'id': self.unit_id(video), 'name': video.name, 'status': 'running'})
-            try:
-                if mode == "real_time":
-                    return DealVideo.run_video(video, self.user, self.log)
-                elif mode == "live":
-                    return DealVideo.run_live(video, self.user, self.log)
-                else:
-                    # 普通回退不计失败，也不生成告警。
-                    try:
-                        # 同时屏蔽秒刷探测中的底层请求与错误日志。
-                        with logger.contextualize(instant_probe=True):
-                            result = video.do_finish()
-                    except Exception:
-                        result = False
-                    if result:
-                        return True
-                    return DealVideo.run_video(video, self.user, self.log)
-            except Exception as e:
-                video.last_error = f'视频处理异常：{e}'
-                return False
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(_process_video, task): task for task in video_tasks}
+            def attempt():
+                try:
+                    if mode == "real_time":
+                        return DealVideo.run_video(video, self.user, self.log)
+                    elif mode == "live":
+                        return DealVideo.run_live(video, self.user, self.log)
+                    else:
+                        # 普通回退不计失败，也不生成告警。
+                        try:
+                            # 同时屏蔽秒刷探测中的底层请求与错误日志。
+                            with runtime.contextualize(instant_probe=True):
+                                result = video.do_finish()
+                        except Exception:
+                            result = False
+                        if result:
+                            return True
+                        return DealVideo.run_video(video, self.user, self.log)
+                except Exception as e:
+                    video.last_error = network_error_message(e) if is_network_error(e) else f'视频处理异常：{e}'
+                    return False
+
+            result = attempt()
+            # 单次 DNS/TLS 抖动在实机出现过「失败后下一条立即成功」：给网络错误一次
+            # 短暂重试，避免把可恢复的瞬间故障直接记成任务点失败。
+            if not result and not getattr(video, 'skipped', False) \
+                    and is_network_error(getattr(video, 'last_error', '')):
+                self.log.warning(f"  [网络] {video.name} 连接失败，5 秒后重试一次")
+                runtime.sleep(5)
+                video.last_error = ""
+                result = attempt()
+            return result
+
+        network_failures = 0
+        abort_reason = ""
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        futures = {executor.submit(_process_video, task): task for task in video_tasks}
+        try:
             finished = 0
             for future in as_completed(futures):
                 task = futures[future]
@@ -376,7 +400,8 @@ class DealVideo:
                             failed += 1
                 except Exception as e:
                     failed += 1
-                    task['video'].last_error = f'视频处理异常：{e}'
+                    network = is_network_error(e)
+                    task['video'].last_error = network_error_message(e) if network else f'视频处理异常：{e}'
                     result = False
                 reason = getattr(task['video'], 'last_error', '')
                 if not isinstance(reason, str) or not reason:
@@ -388,12 +413,38 @@ class DealVideo:
                              payload={'id': self.unit_id(task['video']), 'name': video_name,
                                       'kind': 'video', 'reason': '' if result else reason,
                                       'status': status})
+                if self.ui is not None:
+                    # 每完成一个视频就计入「任务点」，长课程的总览与详情不必等整门课结束
+                    if status == 'succeeded':
+                        self.ui.count_success()
+                    elif status == 'failed':
+                        self.ui.count_failed()
+                    else:
+                        self.ui.count_skipped()
                 runtime.emit("media_progress", "视频批量刷取进度", stage="video", payload={
                     "current": finished,
                     "total": total,
                     "success": success,
                     "failed": failed,
                 })
+                if status == 'failed' and is_network_error(reason):
+                    network_failures += 1
+                else:
+                    network_failures = 0
+                # 串行刷取时网络持续不可用：单次抖动已重试过一次，连续 3 个仍失败
+                # 才停止（实测一次 DNS 中断会让剩余视频逐个空等 30 秒并被记失败）。
+                if max_workers == 1 and network_failures >= 3:
+                    abort_reason = network_error_message(reason)
+                    break
+        finally:
+            for pending in futures:
+                pending.cancel()
+            executor.shutdown(wait=not abort_reason, cancel_futures=True)
+
+        if abort_reason:
+            raise NetworkException(
+                f"{abort_reason}（{network_failures} 个视频因网络失败后已停止后续刷取，"
+                f"本次成功 {success} 个；恢复网络后重新执行即可，已完成的视频不会重复）")
 
         return {"success": success, "failed": failed, "total": total}
 

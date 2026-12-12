@@ -223,7 +223,31 @@ def import_from_source_once():
     return {"imported": True, "count": result.get("imported", 0), **result}
 
 
-def stats(days: int = 7) -> dict:
+def counters() -> dict:
+    """总览用的轻量统计：总数、命中、查询次数、命中率。
+
+    stats() 每次都要把全表题目读出来逐条判断是否乱码；总览每次刷新都调用它，
+    题库大了以后这是整页最慢的一步。这里只读计数，不扫描题目内容。
+    """
+    conn = _connect()
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM question_cache").fetchone()[0]
+        hits = conn.execute("SELECT COALESCE(SUM(hit_count), 0) FROM question_cache").fetchone()[0]
+        counters = dict(conn.execute("SELECT key, value FROM question_stats").fetchall())
+    finally:
+        conn.close()
+    lookups = int(counters.get("lookups", 0) or 0)
+    cache_hits = int(counters.get("hits", 0) or 0)
+    return {
+        "total": int(total or 0),
+        "hits": int(hits or 0),
+        "lookups": lookups,
+        "hit_rate": round(cache_hits / lookups, 4) if lookups else 0.0,
+    }
+
+
+def stats(days: int = 7, light: bool = False) -> dict:
+    """答题缓存统计。light=True 时跳过「疑似乱码」的全表扫描（suspicious 记为 None）。"""
     conn = _connect()
     try:
         total = conn.execute("SELECT COUNT(*) FROM question_cache").fetchone()[0]
@@ -243,10 +267,12 @@ def stats(days: int = 7) -> dict:
         latest = conn.execute(
             "SELECT question_text, answer, created_at FROM question_cache ORDER BY created_at DESC LIMIT 5"
         ).fetchall()
-        suspicious = 0
-        for row in conn.execute("SELECT question_text, answer FROM question_cache"):
-            if _cache_issues(row["question_text"], row["answer"]):
-                suspicious += 1
+        suspicious = None
+        if not light:
+            suspicious = 0
+            for row in conn.execute("SELECT question_text, answer FROM question_cache"):
+                if _cache_issues(row["question_text"], row["answer"]):
+                    suspicious += 1
     finally:
         conn.close()
 
@@ -439,11 +465,14 @@ def preview_records(records: list, errors: list = None) -> dict:
     conn = _connect()
     try:
         existing = set()
-        if records:
-            hashes = [record["hash"] for record in records]
-            placeholders = ",".join("?" for _ in hashes)
+        hashes = list(dict.fromkeys(record["hash"] for record in records if record.get("hash")))
+        # 分块查询：SQLite 单条语句的绑定参数有上限（默认 32766），
+        # 一次导入几万道题时拼成一个超长 IN (...) 会直接报「too many SQL variables」
+        for start in range(0, len(hashes), 500):
+            chunk = hashes[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
             for row in conn.execute(
-                f"SELECT hash FROM question_cache WHERE hash IN ({placeholders})", tuple(hashes)
+                f"SELECT hash FROM question_cache WHERE hash IN ({placeholders})", tuple(chunk)
             ):
                 existing.add(row["hash"])
     finally:

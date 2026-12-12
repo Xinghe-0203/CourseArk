@@ -4,8 +4,10 @@ import os
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
+from pydantic import ValidationError
 
-from .. import paths, question_bank_manager
+from .. import errors, paths, question_bank_manager
+from ..errors import ApiError
 from .. import main
 
 router = APIRouter()
@@ -111,9 +113,21 @@ async def bank_import_db(request: Request):
             import shutil
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    payload = main.QuestionBankImportPath(**await request.json())
+    try:
+        body = await request.json()
+    except ValueError:
+        raise ApiError(400, "请求内容不是合法的 JSON", code="invalid_json")
+    if not isinstance(body, dict):
+        raise ApiError(400, "请求内容应是 JSON 对象（包含 path / overwrite / preview_only 字段）",
+                       code="invalid_json")
+    try:
+        payload = main.QuestionBankImportPath(**body)
+    except ValidationError as exc:
+        # 手工解析的请求体不经过 FastAPI 的参数校验，这里转成同构的 422
+        return errors.validation_response(422, exc.errors())
     if not payload.path:
-        raise HTTPException(status_code=400, detail="请提供题库文件路径或上传文件")
+        raise ApiError(400, "请提供题库文件路径或上传文件", code="missing_field",
+                       action="在表单里填写服务器上的题库 .db 文件路径，或改用「上传文件」")
     return main._import_db_path(payload.path, payload.overwrite, payload.preview_only)
 
 

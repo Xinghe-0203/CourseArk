@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -13,6 +14,23 @@ if WEBUI_ROOT not in sys.path:
 CLI_COPY = os.path.join(WEBUI_ROOT, "cli_copy")
 if CLI_COPY not in sys.path:
     sys.path.insert(0, CLI_COPY)
+
+# app/ 会拉起的四类子进程脚本：它们都会带着账号密码去连接学习通
+_WORKER_SCRIPTS = {"runner.py", "sync_runner.py", "session_runner.py", "catalog_runner.py"}
+_REAL_POPEN = subprocess.Popen
+
+
+def _guard_worker_popen(args, *more_args, **kwargs):
+    """sandbox 夹具内的 subprocess.Popen：只拦截 Worker 启动，其它子进程照常放行。
+
+    args 就是命令本身（列表或字符串）：Popen([python, 脚本, 参数...]) 的第一个位置参数。
+    """
+    command = args if args is not None else kwargs.get("args")
+    if isinstance(command, (list, tuple)) and len(command) > 1:
+        script = str(command[1]).replace("\\", "/").lower()
+        if "/worker/" in script and script.rsplit("/", 1)[-1] in _WORKER_SCRIPTS:
+            raise RuntimeError("测试环境禁止启动会联网的 Worker 子进程（请 mock subprocess.Popen）")
+    return _REAL_POPEN(args, *more_args, **kwargs)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -106,6 +124,12 @@ def sandbox(monkeypatch):
             main_module.session_service.SessionService, "sessions")
 
     _rebuild_resources()
+
+    # 测试默认不得启动会连接学习通的 Worker 子进程（任务 / 会话 / 同步 / 目录四类 runner）。
+    # 此前只靠「调度线程 1 秒一拍、用例跑得够快」：pending 任务存在期间用例一旦停留超过
+    # 一拍，调度器就会真的拉起 Worker 去登录假账号。需要验证启动参数的用例自行 patch
+    # subprocess.Popen（后应用的 patch 先生效，撤销时自动回到这里的守卫）。
+    monkeypatch.setattr(subprocess, "Popen", _guard_worker_popen)
 
     yield tmp
     _rebuild_resources()

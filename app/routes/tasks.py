@@ -1,4 +1,5 @@
-"""任务路由：批次创建、任务列表/详情/控制、事件检索与导出、历史与已完成。"""
+"""任务路由：批次创建、任务列表/详情/控制（单个与批量）、定时开始、删除与清理、
+事件检索与导出、历史与已完成。"""
 
 import json
 import time
@@ -6,10 +7,13 @@ import time
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 
-from .. import narrative
+from ..errors import ApiError
 from ..log_redaction import redact
+from ..task_manager import STATUS_LABELS, control_refusal
 from ..task_model import RunCreateRequest, build_tasks, is_terminal
+from ..work_progress import unit_items
 from .. import main
+from .. import narrative
 
 router = APIRouter()
 
@@ -19,13 +23,15 @@ def create_run(payload: RunCreateRequest):
     try:
         run_id, tasks, params = build_tasks(payload)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise ApiError(400, str(exc), code="invalid_request")
     main.manager.create_run(tasks, run_id, note=payload.note)
     return {
         "run_id": run_id,
         "task_ids": [task["id"] for task in tasks],
         "count": len(tasks),
         "params": params.snapshot(),
+        # 定时开始时间原样带回，界面据此提示「将于 X 自动开始」
+        "not_before": payload.not_before or None,
     }
 
 
@@ -37,6 +43,26 @@ def list_runs(limit: int = Query(default=50, ge=1, le=200),
     for row in rows:
         row["tasks"] = db.count_tasks({"run_id": row["id"]})
     return {"items": rows}
+
+
+def _resolve_task_ids(payload) -> list:
+    """批量接口的目标：优先用任务 id 列表，否则按筛选条件选中一批（有上限）。"""
+    if payload.task_ids:
+        return list(dict.fromkeys(payload.task_ids))
+    filters = {"status": payload.status, "account_id": payload.account_id,
+               "feature": payload.feature, "run_id": getattr(payload, "run_id", ""),
+               "q": payload.q}
+    if not any(filters.values()):
+        raise ApiError(400, "请提供任务列表，或至少一个筛选条件（状态、账号、功能等）",
+                       code="missing_field")
+    ids, offset = [], 0
+    while True:
+        page = main.db.list_tasks(filters, limit=500, offset=offset)
+        ids.extend(row["id"] for row in page)
+        if len(page) < 500 or len(ids) >= main.BULK_LIMIT:
+            break
+        offset += len(page)
+    return ids[:main.BULK_LIMIT]
 
 
 @router.get("/api/tasks")
@@ -60,7 +86,9 @@ def list_tasks(status: str = "", account_id: str = "", run_id: str = "",
     rows = db.list_tasks(filters, limit, offset)
     # T5：一次批量预取非 succeeded 任务的未完成单元数，替代逐行 _unfinished_units
     precomputed = main._unfinished_units_batch(rows)
-    items = [main._task_view(row, precomputed) for row in rows]
+    # 批次备注与排队位次各一条 SQL，不随任务数增长
+    batch = main._batch_info(rows)
+    items = [main._task_view(row, precomputed, batch) for row in rows]
     if include_live:
         for row, item in zip(rows, items):
             if item.get("status") in main.LIVE_STATUSES:
@@ -84,8 +112,17 @@ def task_detail(task_id: str):
     # 明细为空时说明原因，避免「显示已完成但看不到任何作答」
     detail["answers_note"] = main._answers_note(row, answers, detail.get("stats") or {})
     detail["live"] = main._live_view(row)
+    # 任务点明细（计划顺序，每项带状态与结果说明）；已结束的任务另给出未完成项
+    units = unit_items((detail.get("stats") or {}).get("work"))
+    detail["units"] = units
+    # 执行记录（哪个任务点是何时开始、成功/失败/受阻、原因）
+    detail["unit_timeline"] = main._unit_timeline(task_id)
+    if detail.get("issues"):
+        detail["issues"]["items"] = [item for item in units if item["status"] != "succeeded"]
     return detail
 
+
+# ---------------- 控制：单个 ----------------
 
 @router.post("/api/tasks/{task_id}/pause")
 def pause_task(task_id: str):
@@ -118,7 +155,7 @@ def resume_task(task_id: str):
         return detail
     if status in ("paused", "pausing"):
         return main._control(main.manager.resume, task_id)
-    raise HTTPException(status_code=409, detail="仅中断、已停止或失败的任务可以继续执行")
+    raise ApiError(409, control_refusal("resume", status), code="invalid_state")
 
 
 @router.post("/api/tasks/{task_id}/stop")
@@ -133,11 +170,71 @@ def retry_task(task_id: str):
     if not row:
         raise HTTPException(status_code=404, detail="任务不存在")
     if not is_terminal(row["status"]):
-        raise HTTPException(status_code=409, detail="仅终态任务可以重试")
+        raise ApiError(409, f"任务还在进行中（{STATUS_LABELS.get(row['status'], row['status'])}），"
+                            "不需要重新执行；想从头再来请先停止它", code="invalid_state")
     try:
         return main._task_view(main.manager.retry_task(task_id))
     except KeyError:
         raise HTTPException(status_code=404, detail="任务不存在")
+
+
+@router.post("/api/tasks/{task_id}/schedule")
+def schedule_task(task_id: str, payload: main.ScheduleRequest):
+    """设置 / 取消排队中任务的定时开始时间。"""
+    try:
+        return main._task_view(main.manager.schedule(task_id, payload.not_before))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    except ValueError as exc:
+        raise ApiError(409, str(exc), code="invalid_state")
+
+
+@router.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str):
+    """删除一个已结束的任务（连同事件与残留文件）。"""
+    result = main.manager.delete_tasks([task_id])
+    if result["deleted"]:
+        return {"ok": True, "id": task_id}
+    skipped = result["skipped"][0]
+    if skipped["status"] is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    raise ApiError(409, skipped["reason"], code="invalid_state")
+
+
+# ---------------- 控制：批量 ----------------
+
+@router.post("/api/tasks/control")
+def control_tasks(payload: main.BulkControlRequest):
+    """
+    批量暂停 / 继续 / 停止 / 重新执行。
+
+    逐个下达，单个被拒绝不影响其余；响应里逐条给出结果与被拒绝的原因。
+    「继续」对已结束（失败 / 中断 / 已停止）的任务等于用原参数重新执行。
+    """
+    task_ids = _resolve_task_ids(payload)
+    try:
+        return main.manager.control_many(task_ids, payload.operation)
+    except ValueError as exc:
+        raise ApiError(400, str(exc), code="invalid_operation")
+
+
+@router.post("/api/tasks/cleanup")
+def cleanup_tasks(payload: main.HistoryCleanupRequest):
+    """
+    清理历史（只针对已结束的任务）。preview=true 只统计不删除，供确认框展示数量。
+    进行中的任务任何条件下都不会被删除。
+    """
+    before = payload.before or 0
+    if payload.older_than_days:
+        days_ago = time.time() - payload.older_than_days * 86400
+        before = max(before, days_ago)
+    try:
+        return main.manager.cleanup_history(
+            status=payload.status, account_id=payload.account_id, feature=payload.feature,
+            q=payload.q, before=before, keep_latest=payload.keep_latest,
+            preview=payload.preview, task_ids=payload.task_ids)
+    except ValueError as exc:
+        raise ApiError(400, str(exc), code="invalid_request")
 
 
 @router.get("/api/tasks/{task_id}/events")
@@ -250,8 +347,9 @@ def history(status: str = "", account_id: str = "", feature: str = "",
                "q": q, "since": since or None, "until": until or None}
     rows = db.list_tasks(filters, limit, offset)
     precomputed = main._unfinished_units_batch(rows)
+    batch = main._batch_info(rows)
     return {"total": db.count_tasks(filters),
-            "items": [main._task_view(row, precomputed) for row in rows]}
+            "items": [main._task_view(row, precomputed, batch) for row in rows]}
 
 
 @router.get("/api/completed")
@@ -260,7 +358,7 @@ def completed_tasks(feature: str = "", account_id: str = "", q: str = "",
                     limit: int = Query(default=30, ge=1, le=100),
                     offset: int = Query(default=0, ge=0)):
     """
-    已结束任务的完整视图（「已完成」专页数据源）
+    已结束任务的完整视图（「已结束」页签数据源）
 
     与 /api/history 的区别：这里逐条补充逐题汇总、耗时、结果说明与考试信息，
     用于集中展示「各种已完成的具体信息」。明细事件按任务各查一次，
@@ -278,5 +376,6 @@ def completed_tasks(feature: str = "", account_id: str = "", q: str = "",
     rows = db.list_tasks(filters, limit, offset)
     # T5：逐题明细一次批量预取（每任务最近 ANSWER_EVENT_LIMIT 条），消灭逐行 _task_answers
     answer_map = db.answers_batch([row["id"] for row in rows], main.ANSWER_EVENT_LIMIT)
-    return {"total": db.count_tasks(filters),
-            "items": [main._completed_view(row, answer_map.get(row["id"])) for row in rows]}
+    batch = main._batch_info(rows)
+    views = [main._completed_view(row, answer_map.get(row["id"]), batch) for row in rows]
+    return {"total": db.count_tasks(filters), "items": views}

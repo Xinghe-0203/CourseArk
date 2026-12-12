@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     error TEXT DEFAULT '',
     created_at REAL NOT NULL,
     started_at REAL,
-    finished_at REAL
+    finished_at REAL,
+    not_before REAL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
@@ -145,11 +146,33 @@ class Database:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         with self._lock:
             self._conn.executescript(SCHEMA)
+            self._migrate()
             self._conn.execute(
                 "INSERT OR REPLACE INTO settings_meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
             self._conn.commit()
+            self._event_id_floor = self._load_event_id_floor()
+
+    def _migrate(self):
+        """增量迁移（只加列，不动既有数据）：旧版本的数据文件打开即升级。"""
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(tasks)")}
+        if "not_before" not in columns:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN not_before REAL")
+
+    def _load_event_id_floor(self) -> int:
+        """事件 id 的历史最高水位。
+
+        删除任务会连带删除它的事件行，其中可能就有全表最大的 id。若只看表内 MAX(id)，
+        新事件会复用浏览器已经收到过的 id，SSE 的游标去重会把它们当成重复全部丢弃
+        （表现为删过一条历史后界面不再自动刷新）。
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM settings_meta WHERE key = 'event_id_floor'").fetchone()
+            return int(row["value"]) if row else 0
+        except (sqlite3.Error, TypeError, ValueError):
+            return 0
 
     def close(self):
         with self._lock:
@@ -281,6 +304,53 @@ class Database:
         )
         return self.get_run(run_id)
 
+    def create_run_with_tasks(self, run_id: str, tasks: list, note: str = "") -> dict:
+        """批次与子任务在同一把锁内一次写入。
+
+        「清理空批次」与「新建批次」都只看 tasks 表：若批次先落库、子任务随后才写，
+        中间被清理线程插进来就会把刚建的批次当成空批次删掉。
+        """
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO runs(id, created_at, source, status, total, note) VALUES(?, ?, 'web', 'running', ?, ?)",
+                (run_id, now, len(tasks), note),
+            )
+            for task in tasks:
+                self._conn.execute(
+                    """INSERT INTO tasks
+                       (id, run_id, account_id, account_label, course_id, class_id, cpi, course_name,
+                        feature, status, params_json, progress_json, stats_json, created_at, not_before)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        task["id"],
+                        run_id,
+                        task["account_id"],
+                        task.get("account_label", ""),
+                        task.get("course_id", ""),
+                        task.get("class_id", ""),
+                        task.get("cpi", ""),
+                        task.get("course_name", ""),
+                        task["feature"],
+                        task.get("status", "pending"),
+                        json.dumps(task.get("params", {}), ensure_ascii=False),
+                        json.dumps(task.get("progress", {}), ensure_ascii=False),
+                        json.dumps(task.get("stats", {}), ensure_ascii=False),
+                        task.get("created_at", now),
+                        task.get("not_before") or None,
+                    ),
+                )
+            self._conn.commit()
+        return self.get_run(run_id)
+
+    def run_notes(self, run_ids: list) -> dict:
+        """批量取批次备注：{run_id: note}（任务列表每行显示「这一批是干什么的」）。"""
+        ids = [str(value) for value in run_ids if value]
+        if not ids:
+            return {}
+        return {row["id"]: row["note"] for row in self._query(
+            "SELECT id, note FROM runs WHERE id IN (%s)" % ",".join("?" for _ in ids), tuple(ids))}
+
     def get_run(self, run_id: str):
         return self._query_one("SELECT * FROM runs WHERE id = ?", (run_id,))
 
@@ -316,8 +386,8 @@ class Database:
         self._execute(
             """INSERT INTO tasks
                (id, run_id, account_id, account_label, course_id, class_id, cpi, course_name,
-                feature, status, params_json, progress_json, stats_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                feature, status, params_json, progress_json, stats_json, created_at, not_before)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 task["id"],
                 task.get("run_id"),
@@ -333,6 +403,7 @@ class Database:
                 json.dumps(task.get("progress", {}), ensure_ascii=False),
                 json.dumps(task.get("stats", {}), ensure_ascii=False),
                 task.get("created_at", time.time()),
+                task.get("not_before") or None,
             ),
         )
         return self.get_task(task["id"])
@@ -340,12 +411,25 @@ class Database:
     def get_task(self, task_id: str):
         return self._query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
 
+    def get_tasks(self, task_ids: list) -> list:
+        """按 id 批量取任务行（保持传入顺序）。"""
+        ids = list(dict.fromkeys(str(value) for value in task_ids if value))
+        if not ids:
+            return []
+        rows = {}
+        chunk = 500
+        for start in range(0, len(ids), chunk):
+            part = ids[start:start + chunk]
+            rows.update({row["id"]: row for row in self._query(
+                "SELECT * FROM tasks WHERE id IN (%s)" % ",".join("?" for _ in part), tuple(part))})
+        return [rows[task_id] for task_id in ids if task_id in rows]
+
     def update_task(self, task_id: str, **fields):
         if not fields:
             return
         allowed = {
             "status", "stage", "pid", "progress_json", "stats_json", "error",
-            "started_at", "finished_at", "account_label", "course_name",
+            "started_at", "finished_at", "account_label", "course_name", "not_before",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:
@@ -402,6 +486,10 @@ class Database:
         if filters.get("until"):
             clauses.append("created_at <= ?")
             params.append(float(filters["until"]))
+        if filters.get("finished_before"):
+            # 清理历史用：只选「在此之前就已结束」的任务
+            clauses.append("finished_at IS NOT NULL AND finished_at <= ?")
+            params.append(float(filters["finished_before"]))
         if filters.get("q"):
             clauses.append("(course_name LIKE ? OR account_label LIKE ?)")
             like = f"%{filters['q']}%"
@@ -426,11 +514,89 @@ class Database:
             "?" for _ in ACTIVE_STATUSES), ACTIVE_STATUSES)
         return [row["id"] for row in rows]
 
-    def pending_tasks(self, limit: int = 50) -> list:
+    def pending_tasks(self, limit: int = 50, offset: int = 0, due_only: bool = True) -> list:
+        """排队中的任务，先创建的先执行。due_only=True 时不含未到定时开始时间的任务。"""
+        clause = "AND (not_before IS NULL OR not_before <= ?)" if due_only else ""
+        params = ([time.time()] if due_only else []) + [int(limit), int(offset)]
         return self._query(
-            "SELECT * FROM tasks WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?",
-            (limit,),
+            f"SELECT * FROM tasks WHERE status = 'pending' {clause} "
+            "ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?", tuple(params))
+
+    def pending_queue(self) -> list:
+        """全部排队任务的调度顺序（含未到时间的定时任务）：[{id, account_id, not_before}]"""
+        return self._query(
+            "SELECT id, account_id, COALESCE(not_before, 0) AS not_before "
+            "FROM tasks WHERE status = 'pending' ORDER BY created_at ASC, id ASC")
+
+    def find_active_duplicate(self, account_id: str, course_id: str, class_id: str,
+                              feature: str, exclude_id: str = "") -> list:
+        """同一「账号 + 课程 + 班级 + 功能」尚未结束的任务（续跑幂等用，不限条数）。
+
+        不含 stopping：它马上就会结束，把它当作「已有在途任务」会让续跑凭空消失。
+        """
+        statuses = [status for status in ACTIVE_STATUSES if status != "stopping"]
+        placeholders = ",".join("?" for _ in statuses)
+        return self._query(
+            f"""SELECT * FROM tasks
+                WHERE account_id = ? AND course_id = ? AND class_id = ? AND feature = ?
+                  AND status IN ({placeholders}) AND id != ?
+                ORDER BY created_at ASC LIMIT 5""",
+            (account_id, course_id or "", class_id or "", feature, *statuses, exclude_id))
+
+    def terminal_task_ids_before(self, cutoff: float, limit: int = 500) -> list:
+        """结束时间早于 cutoff 的终态任务 id（保留期自动清理用），按结束时间从旧到新。"""
+        placeholders = ",".join("?" for _ in TERMINAL_STATUSES)
+        rows = self._query(
+            f"""SELECT id FROM tasks
+                WHERE status IN ({placeholders}) AND finished_at IS NOT NULL AND finished_at < ?
+                ORDER BY finished_at ASC LIMIT ?""",
+            (*TERMINAL_STATUSES, float(cutoff), int(limit)),
         )
+        return [row["id"] for row in rows]
+
+    def delete_tasks(self, task_ids: list, drop_empty_runs: bool = True, chunk: int = 200) -> int:
+        """
+        删除任务及其全部事件，返回删除的任务数。调用方须保证都是终态任务。
+
+        同一把锁内完成：先落事件缓冲（否则缓冲里的事件会在任务删除后又被写回，
+        成为指向不存在任务的孤儿行），删完再把没有任何任务的空批次一并清掉。
+        """
+        ids = [str(value) for value in task_ids if value]
+        if not ids:
+            return 0
+        deleted = 0
+        with self._lock:
+            self.flush_events()
+            try:
+                for start in range(0, len(ids), chunk):
+                    part = ids[start:start + chunk]
+                    placeholders = ",".join("?" for _ in part)
+                    self._conn.execute(
+                        f"DELETE FROM task_events WHERE task_id IN ({placeholders})", tuple(part))
+                    cursor = self._conn.execute(
+                        f"DELETE FROM tasks WHERE id IN ({placeholders})", tuple(part))
+                    deleted += cursor.rowcount or 0
+                if drop_empty_runs:
+                    self._conn.execute(
+                        "DELETE FROM runs WHERE id NOT IN "
+                        "(SELECT run_id FROM tasks WHERE run_id IS NOT NULL)")
+                self._conn.commit()
+            except sqlite3.Error:
+                self._conn.rollback()
+                raise
+        return deleted
+
+    def stale_active_count(self, older_than: float) -> int:
+        """开始时间早于 older_than（Unix 秒）却仍未结束的任务数（环境自检用：
+        正常情况下它们都该有对应的后台进程）。"""
+        statuses = [status for status in ACTIVE_STATUSES if status != "pending"]
+        placeholders = ",".join("?" for _ in statuses)
+        row = self._query_one(
+            f"""SELECT COUNT(*) AS c FROM tasks
+                WHERE status IN ({placeholders}) AND started_at IS NOT NULL AND started_at < ?""",
+            (*statuses, float(older_than)),
+        )
+        return int(row["c"]) if row else 0
 
     def count_active(self) -> int:
         row = self._query_one(
@@ -466,6 +632,8 @@ class Database:
         可直接用作 SSE 游标；未落库的行由 flush_events 按显式 id 写入。"""
         with self._lock:
             next_id = self._next_event_id()
+            # 水位即时推进（落库时再持久化）：同一批缓冲里的后续事件继续往上编号
+            self._event_id_floor = next_id
             record = (
                 next_id,
                 task_id,
@@ -485,10 +653,12 @@ class Database:
         return next_id
 
     def _next_event_id(self) -> int:
-        """推算下一个事件 id：表内 MAX(id) 与缓冲中已预分配 id 的最大值 + 1（须持锁调用）"""
+        """推算下一个事件 id：表内 MAX(id)、缓冲中已预分配的最大 id、历史水位三者的最大值 + 1
+        （须持锁调用）。"""
         row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()
         buffered = self._event_buffer[-1][0] if self._event_buffer else 0
-        return max(int(row["m"] if row else 0), buffered) + 1
+        return max(int(row["m"] if row else 0), buffered,
+                   getattr(self, "_event_id_floor", 0)) + 1
 
     def flush_events(self):
         """把缓冲中的事件一次性写入数据库（须持锁调用；id 已预分配，显式写入）"""
@@ -502,6 +672,11 @@ class Database:
             """INSERT INTO task_events(id, task_id, account_id, ts, level, event, stage, message, payload_json)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             rows,
+        )
+        # 水位随缓冲落库：重启后也不会把删掉的事件 id 发给新事件
+        self._conn.execute(
+            "INSERT OR REPLACE INTO settings_meta(key, value) VALUES('event_id_floor', ?)",
+            (str(int(getattr(self, "_event_id_floor", 0))),),
         )
         self._conn.commit()
 

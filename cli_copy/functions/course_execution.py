@@ -17,6 +17,8 @@ class CourseExecution:
         self.handler = handler
         self.jobs = []
         self.stats = {'success': 0, 'failed': 0, 'already_done': 0, 'skipped': 0}
+        # ui 可为 None（单元测试直接构造），回调存在时每个任务点完成即计数
+        self.ui = getattr(handler, 'ui', None)
 
     @staticmethod
     def _quiz_blocked_reason(result):
@@ -40,13 +42,20 @@ class CourseExecution:
     def result(self, job, status, detail=''):
         runtime.emit('work_result', detail or job['name'], stage=job['kind'],
                      level='warning' if status in ('failed', 'blocked') else 'info',
-                     payload={'id': job['id'], 'name': job['name'], 'kind': job['kind'], 'status': status})
+                     payload={'id': job['id'], 'name': job['name'], 'kind': job['kind'],
+                              'status': status, 'detail': detail})
         if status == 'succeeded':
             self.stats['success'] += 1
+            if self.ui is not None:
+                self.ui.count_success()
         elif status in ('failed', 'blocked'):
             self.stats['failed'] += 1
+            if self.ui is not None:
+                self.ui.count_failed()
         else:
             self.stats['skipped'] += 1
+            if self.ui is not None:
+                self.ui.count_skipped()
 
     def discover(self):
         h = self.handler
@@ -152,10 +161,14 @@ class CourseExecution:
             if media is not None and (media.get('job') is None or media.get('job') is False or media.get('isPassed') is True):
                 self.stats['already_done'] += 1
                 runtime.emit('work_result', '此前已完成', stage=kind,
-                             payload={'id': job['id'], 'name': job['name'], 'status': 'succeeded'})
+                             payload={'id': job['id'], 'name': job['name'], 'status': 'succeeded',
+                                      'already_done': True,
+                                      'detail': '平台记录这个任务点此前已完成，本次未重复处理'})
+                if self.ui is not None:
+                    self.ui.task_already_done(job['name'], kind)
                 continue
-            runtime.emit('work_started', '正在处理任务', stage=kind,
-                         payload={'id': job['id'], 'name': job['name'], 'kind': kind, 'status': 'running'})
+            # 「开始处理」只在真正要做的时刻上报：视频等批量任务此刻只是入队，
+            # 以前在这里就把 72 个任务点全标成「进行中」，看起来像全都卡住了
             try:
                 if kind in ('video', 'audio', 'live'):
                     cls = Live if kind == 'live' else Video
@@ -167,6 +180,9 @@ class CourseExecution:
                 elif kind == 'work':
                     exams.append(job)
                 elif kind == 'chapter':
+                    runtime.emit('work_started', '正在处理任务', stage=kind,
+                                 payload={'id': job['id'], 'name': job['name'],
+                                          'kind': kind, 'status': 'running'})
                     if job['chapter'].get('_not_open'):
                         self.result(job, 'blocked', '章节未开放，请在学习通查看开放时间')
                     else:
@@ -176,13 +192,17 @@ class CourseExecution:
                     if cls is None:
                         self.result(job, 'blocked', f'此章节任务类型尚未支持：{kind}，请在学习通处理')
                     else:
+                        runtime.emit('work_started', '正在处理任务', stage=kind,
+                                     payload={'id': job['id'], 'name': job['name'],
+                                              'kind': kind, 'status': 'running'})
                         ok = cls(media, h.user.headers, defaults, h.course_id).do_finish()
                         self.result(job, 'succeeded' if ok else 'failed', '任务点已确认完成' if ok else '平台尚未确认任务点完成')
             except Exception as exc:
                 self.result(job, 'failed', f'任务点处理失败：{exc}')
         if videos:
             from functions.deal_video import DealVideo
-            result = DealVideo(h.user, h.course, h.log).batch_run_videos(videos, h.max_workers)
+            result = DealVideo(h.user, h.course, h.log, self.ui).batch_run_videos(
+                videos, h.max_workers)
             self.stats['success'] += result['success']
             self.stats['failed'] += result['failed']
         if exams:
@@ -190,6 +210,9 @@ class CourseExecution:
             exam = DealExam(h.user, h.course, h.log, h.ui)
             for job in exams:
                 runtime.checkpoint()
+                runtime.emit('work_started', '正在处理任务', stage='work',
+                             payload={'id': job['id'], 'name': job['name'],
+                                      'kind': 'work', 'status': 'running'})
                 try:
                     exam.active_unit_id = job['id']
                     result = exam.answer_work(job['media'], job['defaults'], job['chapter']) or {}
@@ -201,6 +224,6 @@ class CourseExecution:
                                 '测验任务点已确认' if ok else self._quiz_blocked_reason(result))
                 except Exception as exc:
                     self.result(job, 'failed', f'测验处理失败：{exc}')
-        if h.ui:
-            h.ui.record_course_result(self.stats['success'], self.stats['failed'], self.stats['already_done'])
+        # 计数已在每个任务点完成时增量上报（record_course_result 只在收尾
+        # 补报会让长课程在几小时内一直显示 0）
         return {**self.stats, 'chapters': len(h.mission_list)}

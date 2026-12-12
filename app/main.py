@@ -20,6 +20,7 @@ tests/conftest.py 会整体替换本模块上的 db/hub/manager/sessions——�
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -28,17 +29,22 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from . import errors
 from .log_redaction import redact, redact_data
 
 from . import (accounts, events, narrative, paths,
                question_bank_manager, session_service, settings, sync_service)
 from .database import Database
 from .task_manager import TaskManager
-from .task_model import FEATURE_LABELS, is_terminal
+from .task_model import (ACTIVE_STATES, FEATURE_LABELS, TERMINAL_STATES,
+                         is_terminal)
 
 paths.ensure_dirs()
+
+# 全部合法的任务状态（筛选参数校验用）
+KNOWN_STATUSES = ACTIVE_STATES | TERMINAL_STATES
 
 _logger = logging.getLogger("courseark.autosync")
 
@@ -124,6 +130,70 @@ class TaskTargetModel(BaseModel):
     course_name: str = ""
 
 
+BULK_LIMIT = 1000
+
+
+class BulkControlRequest(BaseModel):
+    """批量控制：给出任务 id 列表，或给出与任务列表相同的筛选条件选中一批。"""
+    operation: str
+    task_ids: list[str] = Field(default_factory=list, max_length=BULK_LIMIT)
+    status: str = ""
+    account_id: str = ""
+    feature: str = ""
+    run_id: str = ""
+    q: str = ""
+
+    @field_validator("operation")
+    @classmethod
+    def _operation(cls, value):
+        if value not in ("pause", "resume", "stop", "retry"):
+            raise ValueError("不支持的批量操作，只能是暂停、继续、停止或重新执行")
+        return value
+
+    @field_validator("status")
+    @classmethod
+    def _status(cls, value):
+        # 状态写错时如果静默返回「没有匹配任务」，用户会以为操作成功了
+        unknown = [item for item in str(value or "").split(",") if item and item not in KNOWN_STATUSES]
+        if unknown:
+            raise ValueError(f"未知的任务状态：{'、'.join(unknown)}")
+        return value
+
+
+class HistoryCleanupRequest(BaseModel):
+    """清理历史：只针对已结束的任务。older_than_days 与 before 同时给出时取更早的那个。"""
+    task_ids: list[str] = Field(default_factory=list, max_length=BULK_LIMIT)
+    status: str = ""
+    account_id: str = ""
+    feature: str = ""
+    q: str = ""
+    older_than_days: float = Field(default=0, ge=0, le=3650)
+    before: float = Field(default=0, ge=0)
+    keep_latest: int = Field(default=0, ge=0, le=100)
+    preview: bool = False
+
+
+class ScheduleRequest(BaseModel):
+    """定时开始：Unix 时间戳（秒）；null 或 0 表示取消定时、按排队顺序执行"""
+    not_before: float | None = None
+
+    @field_validator("not_before")
+    @classmethod
+    def _not_before(cls, value):
+        if value is None or value == 0:
+            return None
+        if value < 0:
+            raise ValueError("定时开始时间格式不正确")
+        return value
+
+
+class LLMTestRequest(BaseModel):
+    """AI 连接测试：三个字段都可省略，省略的用已保存的值（便于先测试再保存）。"""
+    base_url: str = Field(default="", max_length=512)
+    api_key: str = Field(default="", max_length=512)
+    model: str = Field(default="", max_length=128)
+
+
 # ============================================================
 # 应用
 # ============================================================
@@ -132,12 +202,20 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         # 首次启动：把源 CLI 的题库与配置一次性导入到 WebUI 数据目录
-        # 两者都只读源文件，且只填充空缺、不覆盖用户已保存的设置
-        question_bank_manager.import_from_source_once()
+        # 两者都只读源文件，且只填充空缺、不覆盖用户已保存的设置。
+        # 任何一步失败都不阻止服务启动，但必须写日志（以前是静默吞掉）。
         try:
-            settings.import_from_source_config(only_empty=True)
+            question_bank_manager.import_from_source_once()
         except Exception:
-            pass  # 配置导入失败不应阻止服务启动
+            _logger.warning("启动时导入源 CLI 题库失败", exc_info=True)
+        try:
+            imported = settings.import_from_source_config(only_empty=True)
+            if imported.get("imported"):
+                _logger.info("已从源 CLI 配置导入 %s 项设置", imported.get("count"))
+        except Exception:
+            _logger.warning("启动时导入源 CLI 配置失败", exc_info=True)
+        # 运行时长从服务真正启动算起（/api/health 与环境自检展示用）
+        app.state.started_at = time.time()
         manager.start()
         # v2.2.1：启动后后台同步已登录账号，解决课程列表一直 0/0 任务点。
         # 线程为 daemon 且不参与启动等待；测试可用 AUTOCXWEBUI_DISABLE_AUTO_SYNC=1 关闭。
@@ -152,7 +230,10 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="CourseArk", docs_url="/api/docs", openapi_url="/api/openapi.json",
                   lifespan=lifespan)
+    # 不经过 lifespan 直接发请求时（部分测试）也有可用的启动时间
+    app.state.started_at = time.time()
 
+    errors.install(app)
     _guard_cross_site_mutations(app)
     _mount_static(app)
     _register_routes(app)
@@ -198,6 +279,7 @@ def _auto_sync_accounts():
             if sync_service.is_syncing(account_id):
                 continue
         except Exception:
+            _logger.warning("启动自动同步：检查账号 %s 同步状态失败", account_id, exc_info=True)
             continue
         try:
             sync_service.sync_account(db, hub, account_id, blocking=True)
@@ -227,7 +309,9 @@ def _guard_cross_site_mutations(app: FastAPI):
             if origin:
                 parsed = urlsplit(origin)
                 if parsed.scheme not in {"http", "https"} or parsed.hostname not in LOCAL_PAGE_HOSTS:
-                    return JSONResponse(status_code=403, content={"detail": "仅接受来自本机页面的请求"})
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "仅接受来自本机页面的请求", "code": "forbidden"})
         return await call_next(request)
 
 
@@ -262,6 +346,9 @@ def _import_db_path(db_path: str, overwrite: bool, preview_only: bool) -> dict:
         raise HTTPException(status_code=400, detail=str(exc))
     except OSError as exc:
         raise HTTPException(status_code=400, detail=f"读取失败: {exc}")
+    except sqlite3.Error as exc:
+        # 不是题库的 .db（例如别的应用的数据库）或文件已损坏
+        raise HTTPException(status_code=400, detail=f"无法读取该题库文件，请确认它是 AutoChaoxingCLI 导出的题库：{exc}")
 
 
 def _control(action, task_id: str):
@@ -271,6 +358,9 @@ def _control(action, task_id: str):
         raise HTTPException(status_code=404, detail="任务不存在")
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except RuntimeError as exc:
+        # 停止时 Worker 不肯退出等运行期故障：不是用户的请求有矛盾，服务暂时处理不了
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 def _json(text, default=None):
@@ -341,15 +431,37 @@ def _unfinished_units_batch(rows: list) -> dict:
             for task_id in targets}
 
 
-def _task_view(row: dict, precomputed: dict = None) -> dict:
-    from .work_progress import summarize
+def _batch_info(rows: list) -> dict:
+    """列表端点的批量附加信息（各一条 SQL，不随任务数增长）：
+    批次备注 notes 与排队位次/等待原因 queue。"""
+    return {
+        "notes": db.run_notes([row.get("run_id") for row in rows if row.get("run_id")]),
+        "queue": manager.queue_info(rows),
+    }
+
+
+def _task_view(row: dict, precomputed: dict = None, batch: dict = None) -> dict:
+    from .work_progress import failure_summary, summarize, specific_failure
+    from .work_progress import unfinished as unfinished_items
     stats = redact_data(_json(row.get("stats_json")))
-    if row.get("status") == "succeeded":
+    status = row.get("status") or ""
+    if status == "succeeded":
         unfinished = 0
     elif precomputed is not None:
         unfinished = precomputed.get(row["id"])
     else:
         unfinished = _unfinished_units(row["id"])
+    work = stats.get("work") if isinstance(stats, dict) else {}
+    work = work if isinstance(work, dict) else {}
+    error = redact(row.get("error", "") or "")
+    # 已结束的任务：把没做完的任务点数与原因摘要直接带在列表里，
+    # 不必点进详情才知道「为什么失败、还剩什么」
+    issues = unfinished_items(work) if status in TERMINAL_STATES and status != "succeeded" else []
+    if status == "failed" and error:
+        # 旧任务落库的是笼统文案；单元数据里已有逐项说明，就地拼出具体原因
+        error = specific_failure(error, work)
+    if batch is None:
+        batch = _batch_info([row])
     return {
         "id": row["id"],
         "run_id": row.get("run_id"),
@@ -361,15 +473,23 @@ def _task_view(row: dict, precomputed: dict = None) -> dict:
         "course_name": row.get("course_name", ""),
         "feature": row["feature"],
         "feature_label": FEATURE_LABELS.get(row["feature"], row["feature"]),
-        "status": row["status"],
+        "status": status,
         "stage": row.get("stage", ""),
         "pid": row.get("pid"),
         "params": _json(row.get("params_json")),
         "stats": stats,
-        "progress": summarize(stats.get("work", {})),
+        "progress": summarize(work),
         # v2.2.1：从 work_plan/work_result 事件恢复的未完成任务点数；无计划事件为 None
         "unfinished_units": unfinished,
-        "error": redact(row.get("error", "")),
+        "error": error,
+        # 未完成项（仅已结束且有未完成单元的任务）：{count, summary}，否则 None
+        "issues": {"count": len(issues), "summary": failure_summary(work)} if issues else None,
+        # 定时开始时间（Unix 秒）；None 表示未设置
+        "not_before": row.get("not_before") or None,
+        # 所属批次的备注（用户创建任务时填写）
+        "run_note": (batch.get("notes") or {}).get(row.get("run_id") or "") or "",
+        # 排队中任务的位次与等待原因：{position, reason, label}；非排队任务为 None
+        "queue": (batch.get("queue") or {}).get(row["id"]),
         "created_at": row.get("created_at"),
         "started_at": row.get("started_at"),
         "finished_at": row.get("finished_at"),
@@ -378,6 +498,48 @@ def _task_view(row: dict, precomputed: dict = None) -> dict:
 
 # 逐题作答明细最多回放的 answer_result 事件条数：长作业也只需最近 500 条
 ANSWER_EVENT_LIMIT = 500
+
+
+# 「执行记录」取这两类事件：work_started（开始处理某任务点）/ work_result（结果）
+UNIT_TIMELINE_EVENTS = ("work_started", "work_result")
+
+
+def _unit_timeline(task_id: str, limit: int = 500) -> list:
+    """按时间正序返回任务点的执行记录（名称/类型/状态/说明），供详情「执行记录」使用。
+
+    stats.work.units 只有最终状态、没有时间与顺序；这里从事件流恢复一次执行过程。
+    """
+    rows = db.list_events(task_id, limit=limit, latest=True)
+    items = []
+    for row in rows:
+        if row.get("event") not in UNIT_TIMELINE_EVENTS:
+            continue
+        payload = redact_data(_json(row.get("payload_json")))
+        if not isinstance(payload, dict) or not payload.get("id"):
+            continue
+        detail = str(payload.get("detail") or payload.get("reason") or "").strip()
+        message = redact(str(row.get("message") or ""))[:200]
+        if not detail:
+            # 成功类事件写的是「播放完成」这类文案；失败时 Worker 自带 reason/detail
+            detail = str(row.get("message") or "")[:300]
+        status = str(payload.get("status") or "")
+        if status == "succeeded" and (payload.get("already_done") or "此前已完成" in message):
+            # 「平台本来就完成了」和「这次执行成功」必须分开看，否则用户会以为
+            # 这些任务点是本次跑的。
+            status = "already_done"
+            detail = detail or "平台记录这个任务点此前已完成"
+        items.append({
+            "ts": float(row.get("ts") or 0),
+            "event": row.get("event"),
+            "unit_id": str(payload.get("id")),
+            "name": str(payload.get("name") or ""),
+            "kind": str(payload.get("kind") or ""),
+            "status": status,
+            "detail": redact(detail)[:300],
+            "level": row.get("level", "info"),
+            "message": message,
+        })
+    return items
 
 
 def _task_exam_view(row: dict, stats: dict) -> dict:
@@ -409,9 +571,9 @@ def _task_exam_view(row: dict, stats: dict) -> dict:
     }
 
 
-def _completed_view(row: dict, answers: list = None) -> dict:
+def _completed_view(row: dict, answers: list = None, batch: dict = None) -> dict:
     """已完成任务视图：在任务视图上补充耗时、逐题汇总、结果说明与考试信息"""
-    view = _task_view(row)
+    view = _task_view(row, batch=batch)
     stats = view.get("stats") or {}
     if answers is None:
         answers = _task_answers(row["id"])
@@ -429,7 +591,8 @@ def _completed_view(row: dict, answers: list = None) -> dict:
 
     exam = _task_exam_view(row, stats)
     view["exam"] = exam
-    reason = redact(row.get("error", "") or "")
+    # _task_view 已把笼统的「部分内容未完成」换成了具体原因
+    reason = view.get("error") or ""
     if not reason and exam and exam.get("already_done"):
         reason = exam.get("detail") or ""
     if not reason:
@@ -552,6 +715,7 @@ _STAGE_ACTIVITY = {
     "work": "AI 正在作答作业",
     "download": "正在下载资源",
     "sync": "正在同步课程",
+    "queue": "正在排队，等待开始",
     "finish": "正在收尾",
 }
 
@@ -630,28 +794,36 @@ def _live_view(row: dict):
                                    latest=True, business=True)
     recent_rows = db.list_events(row["id"], limit=LIVE_EVENT_LIMIT * 2, latest=True)
     activity, activity_at = "", float(started)
+    # 「当前动作」取「最近一条业务事件」与「最近一条播放/进度事件」中更新的一条：
+    # 长视频一播十分钟只发进度事件，以前这里会一直停在上一段业务结果上——
+    # 任务详情的动态看起来就像不更新了。
+    candidates = []
     for item in reversed(business_rows):
         presentation = (_event_view(item) or {}).get("presentation") or {}
         title = str(presentation.get("title") or "").strip()
         if not title:
             continue
         detail = str(presentation.get("detail") or "").strip()
-        activity = f"{title} · {detail}" if detail else title
-        activity_at = float(item.get("ts") or started)
+        candidates.append((float(item.get("ts") or started),
+                           f"{title} · {detail}" if detail else title))
         break
-    if not activity:
-        # 没有业务动态时用最近的进度事件兜底，小窗能看到“当前项”
-        for item in reversed(recent_rows):
-            if item.get("event") in ("log", "worker_exit"):
-                continue
-            presentation = (_event_view(item) or {}).get("presentation") or {}
-            title = str(presentation.get("title") or "").strip()
-            if not title:
-                continue
-            detail = str(presentation.get("detail") or "").strip()
-            activity = f"{title} · {detail}" if detail else title
-            activity_at = float(item.get("ts") or started)
-            break
+    for item in reversed(recent_rows):
+        if item.get("event") not in ("work_progress", "media_progress"):
+            continue
+        payload = redact_data(_json(item.get("payload_json")))
+        if not isinstance(payload, dict):
+            continue
+        current, total = payload.get("current"), payload.get("total")
+        if not (_number(current) and _number(total) and float(total) > 0):
+            continue
+        name = str(payload.get("name") or payload.get("media") or "").strip()
+        stage_key = str(item.get("stage") or "")
+        label = {"video": "正在播放", "audio": "正在收听", "live": "正在观看直播"}.get(stage_key, "正在学习")
+        text = f"{label} · {name} · {current}/{total}" if name else f"{label} · {current}/{total}"
+        candidates.append((float(item.get("ts") or started), text))
+        break
+    if candidates:
+        activity_at, activity = max(candidates, key=lambda entry: entry[0])
     if not activity:
         stage = str(row.get("stage") or "").strip()
         activity = _STAGE_ACTIVITY.get(stage) or ("正在" + stage if stage else "准备中")

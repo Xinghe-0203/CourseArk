@@ -1,559 +1,723 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
-import { Save, Download } from "lucide-vue-next";
-import { state, act } from "../store";
-import { request } from "../api";
-import type { Settings } from "../types";
-import ParameterForm from "../components/ParameterForm.vue";
-const form = reactive<Settings>(JSON.parse(JSON.stringify(state.settings))),
-  tab = ref("learning");
-// 2.2.1 新增字段：老配置里没有 sync_on_start 时按默认开启展示。
-if (form.scheduler && typeof form.scheduler.sync_on_start !== "boolean")
-  form.scheduler.sync_on_start = true;
-const labels: Record<string, string> = {
-  "scheduler.sync_on_start": "启动时自动同步课程",
-  "scheduler.max_active_workers": "同时执行的任务数",
-  "scheduler.stop_grace_seconds": "停止任务的等待时间（秒）",
-  "llm.base_url": "AI 接口地址",
-  "llm.api_key": "API Key",
-  "llm.model": "模型名称",
-  "llm.temperature": "回答随机程度",
-  "llm.max_tokens": "最大输出长度",
-  "llm.timeout": "响应等待时间（秒）",
-  "defaults.video.mode": "视频播放方式",
-  "defaults.video.max_workers": "同时播放的视频数",
-  "defaults.answer.mode": "答题方式",
-  "defaults.answer.no_answer_action": "没有可靠答案时",
-  "defaults.answer.submit_delay": "提交前等待（秒）",
-  "defaults.answer.auto_submit": "自动提交答案",
-  "defaults.learn_count.times": "每个任务点学习次数",
-  "defaults.learn_count.dwell": "每次停留时间（秒）",
-  "defaults.download.path": "资源保存目录",
-  "defaults.download.scope": "资源下载范围",
-  "question_bank.enabled": "启用答题缓存",
-  "question_bank.auto_save": "自动保存已验证的答案",
-  "advanced.request_delay": "请求间隔（秒）",
-  "advanced.request_delay_jitter": "随机间隔（秒）",
-  "advanced.max_retries": "失败重试次数",
-  "advanced.retry_delay": "重试间隔（秒）",
-  "advanced.rotate_ua": "轮换浏览器标识",
-  "advanced.log_level": "诊断记录级别",
-  "server.port": "本机服务端口",
-  "storage.log_retention_days": "日志保留天数",
-  "ui.completed_page_size": "「已完成」页每页条数",
-};
-/** 每个设置项的一句说明，随输入框一起显示，避免只看字段名猜含义。 */
-const hints: Record<string, string> = {
-  "scheduler.sync_on_start": "打开程序后自动读取已登录账号的课程与任务点。",
-  "scheduler.max_active_workers": "同时运行的任务上限。同一账号一次只跑一个任务，不同账号可并行；数值过大更容易触发平台验证。",
-  "scheduler.stop_grace_seconds": "发出停止指令后等待任务收尾的秒数。",
-  "llm.base_url": "兼容 OpenAI 协议的接口地址，例如 https://api.deepseek.com/v1。",
-  "llm.api_key": "只保存在本机；已保存的密钥不会回显，留空表示继续使用。",
-  "llm.model": "用于自动答题的模型名称，例如 deepseek-chat。",
-  "llm.temperature": "0 最稳定，越大回答越随机。答题建议保持较低。",
-  "llm.max_tokens": "单次回答的最大长度，过小可能截断解析结果。",
-  "llm.timeout": "等待模型响应的最长时间，网络较慢时可调大。",
-  "defaults.video.mode": "自动选择最省时的播放方式，或按真实时长播放。",
-  "defaults.video.max_workers": "同时播放的视频数量，0 表示由程序自动决定。",
-  "defaults.answer.mode": "由 AI 自动作答，或只抓取题目交由你手工填写。",
-  "defaults.answer.no_answer_action": "题库与 AI 都没有可靠答案时的处理方式。",
-  "defaults.answer.submit_delay": "提交答案前的等待秒数，避免提交过快。",
-  "defaults.answer.auto_submit": "关闭后只作答不提交，由你确认后再提交。",
-  "defaults.learn_count.times": "「学习次数」类任务点需要重复的次数。",
-  "defaults.learn_count.dwell": "每次学习之间的停留时间，过短会被平台判定异常。",
-  "defaults.download.path": "课件等资源下载到本机的目录。",
-  "defaults.download.scope": "下载全部章节，或只下载你在新建任务时勾选的章节。",
-  "question_bank.enabled": "启用后优先使用本机记住的答案，减少重复调用 AI。",
-  "question_bank.auto_save": "把已验证成功的答案写入本机缓存。",
-  "advanced.request_delay": "两次平台请求之间的基础间隔，过小容易被限流。",
-  "advanced.request_delay_jitter": "在基础间隔上叠加的随机浮动，让请求节奏更像人工。",
-  "advanced.max_retries": "单步失败后的重试次数，0 表示不重试。",
-  "advanced.retry_delay": "两次重试之间的等待秒数。",
-  "advanced.rotate_ua": "每个任务进程使用一个固定浏览器标识（不再逐请求轮换），降低被平台判定为脚本的概率。",
-  "advanced.log_level": "诊断日志的详细程度，排查问题时可临时调低。",
-  "server.port": "本机 WebUI 端口，修改后需要重启服务。",
-  "storage.log_retention_days": "诊断日志保留天数，过期自动清理。",
-  "ui.completed_page_size": "「已完成」专页一页显示多少条记录（10—100）。",
-};
-/** 枚举型设置用下拉框，避免手输错值。 */
-const choices: Record<string, [string, string][]> = {
-  "defaults.video.mode": [
-    ["hybrid", "自动选择播放方式"],
-    ["instant", "优先立即完成"],
-    ["real_time", "按实际时长播放"],
-  ],
-  "defaults.answer.mode": [
-    ["ai", "AI 作答"],
-    ["manual", "只抓题，由我手动作答"],
-  ],
-  "defaults.answer.no_answer_action": [
-    ["skip", "跳过，留待处理"],
-    ["random", "随机选择"],
-  ],
-  "defaults.download.scope": [
-    ["all", "全部章节"],
-    ["chapters", "仅新建任务时勾选的章节"],
-  ],
-  "advanced.log_level": [
-    ["DEBUG", "调试（最详细）"],
-    ["INFO", "常规"],
-    ["WARNING", "仅警告"],
-    ["ERROR", "仅错误"],
-  ],
-};
-/** 每个 tab 负责的设置前缀；learning 由 ParameterForm 单独渲染，不在列表里。 */
-const groups: Record<string, string[]> = {
-  ai: ["llm"],
-  bank: ["question_bank"],
-  ui: ["ui"],
-  advanced: ["scheduler", "advanced", "server", "storage"],
-};
-const tabs: Record<string, string> = {
-  learning: "学习方式",
-  ai: "AI 服务",
-  bank: "答题缓存",
-  ui: "界面显示",
-  advanced: "运行与存储",
-};
-const tabHints: Record<string, string> = {
-  ai: "填写兼容接口与模型。已保存的密钥不会显示，留空会保留。",
-  bank: "答题缓存用于复用已验证的答案；清空或导入请前往「答题缓存」页面。",
-  ui: "调整「已完成」专页等界面的显示方式，保存后立即生效。",
-  advanced: "调整后台并发与等待策略。端口变更需要重启服务。",
-};
-/** 保存反馈：与全局 toast 文案区分，避免同名文本在页面上重复。 */
-const feedback = ref<{ ok: boolean; text: string }>({ ok: true, text: "" });
-function get(path: string): any {
-  return path.split(".").reduce((v, k) => v?.[k], form as Settings);
-}
-function set(path: string, value: unknown) {
-  const keys = path.split(".");
-  const last = keys.pop()!;
-  let node = form;
-  for (const key of keys) {
-    node[key] ??= {};
-    node = node[key];
+import { computed, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
+import {
+  AlertTriangle,
+  Bell,
+  BellRing,
+  CheckCircle2,
+  Download,
+  FileUp,
+  Loader2,
+  Moon,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Sun,
+  Trash2,
+  Upload,
+} from "lucide-vue-next";
+import { api, describeError } from "../api";
+import { loadSettings, navigate, saveSettings, state } from "../store";
+import { toast } from "../services/toast";
+import { confirm } from "../services/confirm";
+import { cycleTheme, isDark, setTheme, themeMode, type ThemeMode } from "../services/theme";
+import {
+  notificationPermission,
+  notificationsSupported,
+  requestNotificationPermission,
+} from "../services/notify";
+import { sections, clone, getPath, setPath, type FieldDef } from "../settingsSchema";
+import Callout from "../components/ui/Callout.vue";
+import StatusPill from "../components/ui/StatusPill.vue";
+import type { DiagnosticItem, DiagnosticReport, LlmTestResult } from "../types";
+
+const route = useRoute();
+const section = ref(String((route.query.section as string) || "ai"));
+const draft = ref<Record<string, unknown>>({});
+const saving = ref(false);
+const fieldError = ref<{ path: string; message: string } | null>(null);
+const loading = ref(true);
+
+watch(
+  () => route.query.section,
+  () => {
+    const next = String((route.query.section as string) || "ai");
+    if (next !== section.value) section.value = next;
+  },
+);
+
+const activeSection = computed(
+  () => sections.find((item) => item.key === section.value) || sections[0]!,
+);
+
+const secretConfigured = computed(() =>
+  Boolean((state.settings as unknown as { secrets?: { llm_api_key_configured?: boolean } }).secrets
+    ?.llm_api_key_configured),
+);
+
+async function resetDraft() {
+  try {
+    await loadSettings(true);
+  } catch (error) {
+    toast.error("设置读取失败：" + describeError(error));
   }
-  node[last] = value;
+  draft.value = clone(state.settings) as Record<string, unknown>;
 }
-function secret(path: string) {
-  return /api_key|token/.test(path);
+
+onMounted(async () => {
+  loading.value = true;
+  await resetDraft();
+  loading.value = false;
+});
+
+function valueOf(field: FieldDef): unknown {
+  return getPath(draft.value, field.path);
 }
-function hasSecret(path: string) {
-  return form.secrets?.[path.replace(/[.-]/g, "_") + "_configured"];
+
+function initialValue(field: FieldDef): unknown {
+  return getPath(state.settings, field.path);
 }
-function update(event: Event, path: string) {
-  const input = event.target as HTMLInputElement;
-  if (input.type === "checkbox") set(path, input.checked);
-  else if (input.tagName === "SELECT") set(path, input.value);
-  else if (input.type === "number")
-    set(path, input.value === "" ? "" : Number(input.value));
-  else set(path, input.value);
+
+function setValue(field: FieldDef, value: unknown) {
+  setPath(draft.value, field.path, value);
+  if (fieldError.value?.path === field.path) fieldError.value = null;
 }
-function fields() {
-  return Object.keys(labels).filter((p) =>
-    groups[tab.value]?.includes(p.split(".")[0]!),
-  );
-}
-async function save() {
-  feedback.value = { ok: true, text: "" };
-  await act(
-    "settings",
-    async () => {
-      const data = JSON.parse(JSON.stringify(form));
-      for (const path of Object.keys(labels).filter(secret)) {
-        if (!get(path)) {
-          const keys = path.split("."),
-            last = keys.pop()!;
-          let node = data;
-          for (const key of keys) node = node[key];
-          delete node[last];
-        }
+
+const changes = computed(() => {
+  const list: { path: string; value: unknown }[] = [];
+  for (const group of sections) {
+    for (const field of group.fields) {
+      const current = valueOf(field);
+      const initial = initialValue(field);
+      if (JSON.stringify(current) !== JSON.stringify(initial)) {
+        // 密钥字段：留空表示不修改（不提交空值，否则会被当作「清除」）
+        if (field.type === "password" && (current === "" || current === null || current === undefined)) continue;
+        list.push({ path: field.path, value: current });
       }
-      await request("/settings", "PATCH", data);
-      state.settings = await request("/settings");
-      Object.assign(form, JSON.parse(JSON.stringify(state.settings)));
-    },
-    "设置已保存，后续创建的任务将使用新配置",
-  );
-  feedback.value = state.error
-    ? { ok: false, text: `保存失败：${state.error}` }
-    : { ok: true, text: "已写入本机配置文件" };
+    }
+  }
+  return list;
+});
+
+const dirty = computed(() => changes.value.length > 0);
+
+async function save() {
+  if (!dirty.value || saving.value) return;
+  saving.value = true;
+  fieldError.value = null;
+  const patch: Record<string, unknown> = {};
+  for (const change of changes.value) setPath(patch, change.path, change.value);
+  const result = await saveSettings(patch);
+  saving.value = false;
+  if (result.ok) {
+    await resetDraft();
+  } else if (result.error?.field) {
+    fieldError.value = { path: result.error.field, message: result.error.message };
+  }
 }
-async function importFile(event: Event) {
-  const file = (event.target as HTMLInputElement).files?.[0];
+
+function discard() {
+  draft.value = clone(state.settings) as Record<string, unknown>;
+  fieldError.value = null;
+  toast.info("已放弃未保存的修改");
+}
+
+async function clearApiKey() {
+  const ok = await confirm({
+    title: "清除 API Key",
+    message: "清除后，AI 作答会停止工作，直到重新填写密钥。已保存的答题缓存仍然可用。",
+    confirmText: "清除密钥",
+    danger: true,
+  });
+  if (!ok) return;
+  const result = await saveSettings({ llm: { api_key: null } });
+  if (result.ok) await resetDraft();
+}
+
+// ---------- AI 连接测试 ----------
+const llmTesting = ref(false);
+const llmResult = ref<LlmTestResult | null>(null);
+
+async function testLlm() {
+  if (llmTesting.value) return;
+  llmTesting.value = true;
+  llmResult.value = null;
+  try {
+    const draftLlm = getPath(draft.value, "llm") as Record<string, unknown> | undefined;
+    llmResult.value = await api.settings.testLlm({
+      base_url: String(draftLlm?.base_url || ""),
+      api_key: String(draftLlm?.api_key || ""),
+      model: String(draftLlm?.model || ""),
+    });
+  } catch (exc) {
+    llmResult.value = {
+      ok: false,
+      code: "request_failed",
+      message: describeError(exc),
+      action: "",
+      latency_ms: 0,
+      model: "",
+      reply: "",
+    };
+  } finally {
+    llmTesting.value = false;
+  }
+}
+
+// ---------- 通知 ----------
+const permission = ref(notificationPermission());
+
+async function allowNotifications() {
+  permission.value = await requestNotificationPermission();
+  if (permission.value === "granted") toast.success("已允许系统通知");
+  else if (permission.value === "denied") {
+    toast.warning("浏览器拒绝了通知权限", {
+      detail: "需要到浏览器/系统设置里允许本页面的通知；桌面版通常默认允许",
+    });
+  }
+}
+
+const permissionLabel = computed(() => {
+  if (!notificationsSupported()) return "当前环境不支持系统通知";
+  if (permission.value === "granted") return "已允许通知";
+  if (permission.value === "denied") return "通知被拒绝";
+  return "还没有申请通知权限";
+});
+
+// ---------- 主题 ----------
+function applyTheme(mode: ThemeMode) {
+  setTheme(mode);
+}
+
+// ---------- 备份与迁移 ----------
+const importing = ref(false);
+const importSourceOnlyEmpty = ref(true);
+const importingSource = ref(false);
+const fileInput = ref<HTMLInputElement | null>(null);
+
+async function importSettingsFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
   if (!file) return;
-  await act(
-    "settings-import",
-    async () => {
-      await request("/settings/import", "POST", { content: await file.text() });
-      state.settings = await request("/settings");
-      Object.assign(form, JSON.parse(JSON.stringify(state.settings)));
-    },
-    "设置已导入",
-  );
+  importing.value = true;
+  try {
+    const content = await file.text();
+    await api.settings.importJson(content);
+    await resetDraft();
+    toast.success("设置已导入");
+  } catch (exc) {
+    toast.error(describeError(exc));
+  } finally {
+    importing.value = false;
+    input.value = "";
+  }
 }
-function importSource() {
-  act(
-    "import-source",
-    async () => {
-      await request("/settings/import-source", "POST", { only_empty: true });
-      state.settings = await request("/settings");
-      Object.assign(form, JSON.parse(JSON.stringify(state.settings)));
-    },
-    "已补充源 CLI 配置",
-  );
+
+async function importFromSource() {
+  importingSource.value = true;
+  try {
+    const result = await api.settings.importSource(importSourceOnlyEmpty.value);
+    if (result.imported) {
+      await resetDraft();
+      toast.success(`已从源配置导入 ${result.count || result.applied.length} 项设置`);
+    } else {
+      toast.info(result.reason || "没有需要导入的设置");
+    }
+  } catch (exc) {
+    toast.error(describeError(exc));
+  } finally {
+    importingSource.value = false;
+  }
+}
+
+async function exportSettings() {
+  window.location.href = api.settings.exportUrl;
+}
+
+// ---------- 环境自检 ----------
+const report = ref<DiagnosticReport | null>(null);
+const reportLoading = ref(false);
+
+async function loadDiagnostics() {
+  reportLoading.value = true;
+  try {
+    report.value = await api.diagnostics();
+  } catch (exc) {
+    toast.error(describeError(exc));
+  } finally {
+    reportLoading.value = false;
+  }
+}
+
+watch(
+  () => section.value,
+  (value) => {
+    if (value === "diagnostics" && !report.value) void loadDiagnostics();
+  },
+  { immediate: true },
+);
+
+function itemTone(level: string): "success" | "warning" | "danger" | "info" {
+  if (level === "error") return "danger";
+  if (level === "warning") return "warning";
+  if (level === "ok") return "success";
+  return "info";
+}
+
+function itemIcon(item: DiagnosticItem) {
+  if (item.level === "error") return AlertTriangle;
+  if (item.level === "warning") return AlertTriangle;
+  if (item.level === "ok") return CheckCircle2;
+  return ShieldCheck;
 }
 </script>
-<template>
-  <div class="settings">
-    <div class="settings-layout">
-      <nav class="settings-nav" aria-label="设置分类">
-        <button
-          v-for="(name, key) in tabs"
-          :key="key"
-          :class="{ selected: tab === key }"
-          :aria-current="tab === key ? 'page' : undefined"
-          @click="tab = key"
-        >
-          {{ name }}
-        </button>
-      </nav>
-      <div class="settings-main">
-        <form class="settings-panel" @submit.prevent="save">
-          <template v-if="tab === 'learning'">
-            <div class="panel-head">
-              <h2>默认学习方式</h2>
-              <p>
-                新建任务时默认使用这里的参数，也可以在向导里临时调整；已有任务按创建时的快照执行。
-              </p>
-            </div>
-            <div class="panel-body">
-              <h3>视频与章节任务</h3>
-              <ParameterForm :params="form.defaults" feature="course_all" />
-              <h3 class="sub-head">章节测验与作业（与上面共用）</h3>
-              <p class="settings-hint">
-                作答方式、没有可靠答案时的处理与提交等待，与视频任务一起保存；
-                「答题缓存」页负责已经记住的答案，这里只管默认策略。
-              </p>
-            </div>
-          </template>
-          <template v-else>
-            <div class="panel-head">
-              <h2>{{ tabs[tab] }}</h2>
-              <p>{{ tabHints[tab] }}</p>
-            </div>
-            <div class="panel-body form-grid">
-              <template v-for="path in fields()" :key="path">
-                <div v-if="typeof get(path) === 'boolean'" class="settings-switch">
-                  <label class="check"
-                    ><input
-                      :checked="get(path)"
-                      type="checkbox"
-                      @change="update($event, path)"
-                    />{{ labels[path] }}</label
-                  ><small v-if="hints[path]" class="settings-hint">{{
-                    hints[path]
-                  }}</small>
-                </div>
-                <label v-else class="field"
-                  >{{ labels[path]
-                  }}<select
-                    v-if="choices[path]"
-                    :value="get(path) ?? ''"
-                    :aria-label="labels[path]"
-                    @change="update($event, path)"
-                  >
-                    <option
-                      v-for="[value, name] in choices[path]"
-                      :key="value"
-                      :value="value"
-                    >
-                      {{ name }}
-                    </option></select
-                  ><input
-                    v-else
-                    :type="
-                      secret(path)
-                        ? 'password'
-                        : typeof get(path) === 'number'
-                          ? 'number'
-                          : 'text'
-                    "
-                    :step="typeof get(path) === 'number' ? 'any' : undefined"
-                    :value="
-                      Array.isArray(get(path))
-                        ? get(path).join(',')
-                        : (get(path) ?? '')
-                    "
-                    :aria-label="labels[path]"
-                    :placeholder="hasSecret(path) ? '已配置，留空保留' : undefined"
-                    @input="update($event, path)"
-                  /><small v-if="hasSecret(path)">已保存 · 输入新值可替换</small
-                  ><small v-if="hints[path]" class="settings-hint">{{
-                    hints[path]
-                  }}</small></label
-                >
-              </template>
-            </div>
-          </template>
-          <div class="panel-foot">
-            <button class="primary" :disabled="state.busy.has('settings')">
-              <Save :size="14" />保存设置
-            </button>
-            <span
-              v-if="feedback.text"
-              class="settings-feedback"
-              :class="{ failed: !feedback.ok }"
-              role="status"
-              >{{ feedback.text }}</span
-            >
-          </div>
-        </form>
 
-        <details class="settings-backup">
-          <summary>配置备份与迁移</summary>
-          <p class="settings-backup-hint">
-            导出的 JSON 不含明文密钥；导入会覆盖同名设置项。
-          </p>
-          <div class="button-row">
-            <a class="button" href="/api/settings/export" download
-              ><Download :size="13" />导出设置</a
-            ><label class="button"
-              >导入设置<input
-                type="file"
-                accept=".json"
-                class="file-input"
-                @change="importFile" /></label
-            ><button @click="importSource">从原 CLI 补充空白配置</button>
+<template>
+  <div class="stack" style="gap: 14px">
+    <div v-if="loading" class="loading-inline"><span class="loading-dot" />正在读取设置…</div>
+
+    <div v-else class="split narrow">
+      <aside class="rail" aria-label="设置分组">
+        <button
+          v-for="item in sections"
+          :key="item.key"
+          class="rail-item"
+          :class="{ on: section === item.key }"
+          @click="navigate('settings', { section: item.key })"
+        >
+          <component :is="item.icon" :size="15" />
+          <div class="rail-main">
+            <div class="rail-name">{{ item.title }}</div>
           </div>
-        </details>
+        </button>
+      </aside>
+
+      <div class="stack" style="gap: 14px">
+        <div class="card">
+          <div class="card-head">
+            <component :is="activeSection.icon" :size="16" />
+            <h2>{{ activeSection.title }}</h2>
+            <span class="card-caption">{{ activeSection.subtitle }}</span>
+          </div>
+          <div class="card-body">
+            <div v-if="activeSection.fields.length" class="settings-fields">
+              <div
+                v-for="field in activeSection.fields"
+                :key="field.path"
+                class="field"
+                :class="{ invalid: fieldError?.path === field.path }"
+              >
+                <div class="row between">
+                  <label :for="'field-' + field.path">{{ field.label }}</label>
+                  <span v-if="field.path === 'llm.api_key' && secretConfigured" class="pill tone-success">
+                    已配置
+                  </span>
+                </div>
+
+                <!-- 文本 / 密钥 -->
+                <input
+                  v-if="field.type === 'text'"
+                  :id="'field-' + field.path"
+                  class="input"
+                  :value="valueOf(field) as string"
+                  :placeholder="field.placeholder"
+                  @input="setValue(field, ($event.target as HTMLInputElement).value)"
+                />
+                <input
+                  v-else-if="field.type === 'password'"
+                  :id="'field-' + field.path"
+                  class="input"
+                  type="password"
+                  autocomplete="new-password"
+                  :value="valueOf(field) as string"
+                  :placeholder="secretConfigured ? '已配置（留空不修改）' : field.placeholder"
+                  @input="setValue(field, ($event.target as HTMLInputElement).value)"
+                />
+
+                <!-- 数字 -->
+                <div v-else-if="field.type === 'number'" class="row">
+                  <input
+                    :id="'field-' + field.path"
+                    class="input"
+                    type="number"
+                    :min="field.min"
+                    :max="field.max"
+                    :step="field.step"
+                    :value="valueOf(field) as number"
+                    @input="
+                      setValue(
+                        field,
+                        ($event.target as HTMLInputElement).value === ''
+                          ? ''
+                          : Number(($event.target as HTMLInputElement).value),
+                      )
+                    "
+                  />
+                  <span v-if="field.unit" class="small muted nowrap">{{ field.unit }}</span>
+                </div>
+
+                <!-- 滑杆 -->
+                <div v-else-if="field.type === 'range'" class="row">
+                  <input
+                    :id="'field-' + field.path"
+                    type="range"
+                    :min="field.min"
+                    :max="field.max"
+                    :step="field.step"
+                    :value="valueOf(field) as number"
+                    @input="setValue(field, Number(($event.target as HTMLInputElement).value))"
+                  />
+                  <span class="small num nowrap" style="width: 42px; text-align: right">
+                    {{ valueOf(field) }}
+                  </span>
+                </div>
+
+                <!-- 下拉 -->
+                <select
+                  v-else-if="field.type === 'select'"
+                  :id="'field-' + field.path"
+                  class="select"
+                  :value="valueOf(field) as string"
+                  @change="setValue(field, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option v-for="option in field.options" :key="String(option.value)" :value="option.value">
+                    {{ option.label }}
+                  </option>
+                </select>
+
+                <!-- 开关 -->
+                <label v-else-if="field.type === 'switch'" class="switch" style="height: 32px">
+                  <input
+                    :id="'field-' + field.path"
+                    type="checkbox"
+                    :checked="Boolean(valueOf(field))"
+                    @change="setValue(field, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="track" />
+                  <span class="switch-hint">{{ Boolean(valueOf(field)) ? "开启" : "关闭" }}</span>
+                </label>
+
+                <span v-if="fieldError?.path === field.path" class="error-text">
+                  {{ fieldError.message }}
+                </span>
+                <span v-else-if="field.hint" class="hint">{{ field.hint }}</span>
+
+                <button
+                  v-if="field.path === 'llm.api_key' && secretConfigured"
+                  class="btn link tiny danger-ink"
+                  style="align-self: flex-start"
+                  @click="clearApiKey"
+                >
+                  <Trash2 :size="11" />清除已保存的密钥
+                </button>
+              </div>
+            </div>
+            <p v-else class="small muted">这一节没有需要逐项填写的设置。</p>
+
+            <!-- AI 连接测试 -->
+            <div v-if="activeSection.extras?.includes('llm-test')" class="stack" style="margin-top: 16px">
+              <div class="divider" />
+              <div class="row">
+                <button class="btn secondary" :disabled="llmTesting" @click="testLlm">
+                  <Loader2 v-if="llmTesting" :size="13" class="spin" />
+                  <ShieldCheck v-else :size="13" />
+                  {{ llmTesting ? "测试中…" : "测试连接" }}
+                </button>
+                <span class="tiny muted">会用当前填写的地址/密钥/模型发一个最小请求；不会暴露密钥。</span>
+              </div>
+              <Callout
+                v-if="llmResult"
+                :level="
+                  llmResult.ok
+                    ? llmResult.code === 'ok'
+                      ? 'success'
+                      : 'warning'
+                    : 'error'
+                "
+                :title="
+                  llmResult.ok
+                    ? llmResult.code === 'ok'
+                      ? '连接成功'
+                      : '连接成功，但模型没有返回正文'
+                    : '连接失败'
+                "
+              >
+                <span>{{ llmResult.message }}</span>
+                <span v-if="llmResult.action" class="small">{{ llmResult.action }}</span>
+                <span v-if="llmResult.ok && llmResult.reply" class="small muted">
+                  模型回复：{{ llmResult.reply }}
+                </span>
+              </Callout>
+            </div>
+
+            <!-- 存储位置（只读信息） -->
+            <div v-if="activeSection.extras?.includes('storage-info')" class="stack" style="margin-top: 16px">
+              <div class="divider" />
+              <dl class="kv-table">
+                <dt>数据目录</dt>
+                <dd class="mono">{{ state.settings.storage?.database || "本机数据目录" }}</dd>
+                <dt>数据库</dt>
+                <dd class="mono">{{ state.settings.storage?.backend || "sqlite" }}</dd>
+                <dt>设置备份</dt>
+                <dd class="mono">{{ state.settings.storage?.backup || "data/settings.backup.json" }}</dd>
+              </dl>
+            </div>
+
+            <!-- 通知 -->
+            <div v-if="activeSection.extras?.includes('notifications')" class="stack" style="margin-top: 16px">
+              <div class="divider" />
+              <div class="row between wrap">
+                <div class="row">
+                  <Bell :size="14" />
+                  <span class="small">{{ permissionLabel }}</span>
+                </div>
+                <button
+                  v-if="notificationsSupported() && permission !== 'granted'"
+                  class="btn sm secondary"
+                  @click="allowNotifications"
+                >
+                  <BellRing :size="13" />允许系统通知
+                </button>
+              </div>
+              <p class="tiny muted">
+                任务完成或失败时，在页面切到后台的情况下发送一条本机系统通知；不会把任何数据发到外部。
+              </p>
+            </div>
+
+            <!-- 主题 -->
+            <div v-if="activeSection.extras?.includes('theme')" class="stack" style="margin-top: 16px">
+              <div class="divider" />
+              <div class="row between wrap">
+                <span class="small">界面主题</span>
+                <div class="row">
+                  <button
+                    class="btn sm"
+                    :class="themeMode === 'light' ? 'primary' : 'secondary'"
+                    @click="applyTheme('light')"
+                  >
+                    <Sun :size="13" />浅色
+                  </button>
+                  <button
+                    class="btn sm"
+                    :class="themeMode === 'dark' ? 'primary' : 'secondary'"
+                    @click="applyTheme('dark')"
+                  >
+                    <Moon :size="13" />深色
+                  </button>
+                  <button
+                    class="btn sm"
+                    :class="themeMode === 'auto' ? 'primary' : 'secondary'"
+                    @click="applyTheme('auto')"
+                  >
+                    跟随系统
+                  </button>
+                </div>
+              </div>
+              <p class="tiny muted">
+                当前：{{ themeMode === "auto" ? (isDark() ? "跟随系统（深色）" : "跟随系统（浅色）") : themeMode === "dark" ? "深色" : "浅色" }}
+                · 也可以点侧栏的主题按钮快速切换（<button class="btn link tiny" @click="cycleTheme()">切换</button>）
+              </p>
+            </div>
+
+            <!-- 备份与迁移 -->
+            <div v-if="activeSection.extras?.includes('backup')" class="stack" style="gap: 14px">
+              <Callout level="info" title="导出设置">
+                <span>导出文件里不会包含 API Key（会以 &lt;redacted&gt; 占位）；导入时占位字段保持本机原值。</span>
+                <template #actions>
+                  <button class="btn sm secondary" @click="exportSettings">
+                    <Download :size="13" />导出设置 JSON
+                  </button>
+                </template>
+              </Callout>
+
+              <div class="field">
+                <label>导入设置</label>
+                <div class="row">
+                  <button class="btn secondary" :disabled="importing" @click="fileInput?.click()">
+                    <FileUp :size="13" />选择导出的 JSON 文件
+                  </button>
+                  <span v-if="importing" class="loading-inline"><span class="loading-dot" />导入中…</span>
+                </div>
+                <input ref="fileInput" type="file" accept=".json,application/json" class="sr-only" @change="importSettingsFile" />
+                <span class="hint">导入是局部合并；文件里没有的字段保持本机当前值。</span>
+              </div>
+
+              <div class="divider" />
+
+              <div class="field">
+                <label>从源 CLI 配置导入</label>
+                <div class="row wrap">
+                  <button class="btn secondary" :disabled="importingSource" @click="importFromSource">
+                    <Loader2 v-if="importingSource" :size="13" class="spin" />
+                    <Upload v-else :size="13" />
+                    {{ importingSource ? "导入中…" : "导入源配置" }}
+                  </button>
+                  <label class="switch">
+                    <input v-model="importSourceOnlyEmpty" type="checkbox" />
+                    <span class="track" />
+                    <span class="switch-hint">只补空缺（不覆盖我改过的值）</span>
+                  </label>
+                </div>
+                <span class="hint">源 CLI 的 config.yml 只读；不会写回源目录。</span>
+              </div>
+            </div>
+
+            <!-- 环境自检 -->
+            <div v-if="activeSection.extras?.includes('diagnostics')" class="stack">
+              <div class="row between">
+                <span class="small muted">
+                  {{ report ? `检查时间：${report.generated_at} · 版本 ${report.version}` : "还没有检查" }}
+                </span>
+                <button class="btn secondary" :disabled="reportLoading" @click="loadDiagnostics">
+                  <RefreshCw :size="13" :class="{ spin: reportLoading }" />重新检查
+                </button>
+              </div>
+
+              <Callout
+                v-if="report"
+                :level="report.overall === 'error' ? 'error' : report.overall === 'warning' ? 'warning' : 'success'"
+                :title="
+                  report.overall === 'error'
+                    ? `发现 ${report.errors} 个会导致任务失败的问题`
+                    : report.overall === 'warning'
+                      ? `有 ${report.warnings} 项建议处理`
+                      : '环境正常'
+                "
+              >
+                <span class="small">
+                  {{
+                    report.overall === "ok"
+                      ? "所有检查项都正常，可以开始创建任务。"
+                      : "逐项说明见下方列表；带「去处理」的条目建议先处理。"
+                  }}
+                </span>
+              </Callout>
+
+              <div v-if="reportLoading" class="loading-inline"><span class="loading-dot" />正在检查…</div>
+
+              <div v-else-if="report" class="diag-list">
+                <div v-for="item in report.items" :key="item.key" class="diag-row" :class="`lvl-${item.level}`">
+                  <component :is="itemIcon(item)" :size="16" class="diag-icon" />
+                  <div class="grow" style="min-width: 0">
+                    <div class="row wrap" style="gap: 8px">
+                      <b>{{ item.label }}</b>
+                      <StatusPill
+                        :tone="itemTone(item.level)"
+                        :label="
+                          item.level === 'error'
+                            ? '需要处理'
+                            : item.level === 'warning'
+                              ? '建议处理'
+                              : item.level === 'ok'
+                                ? '正常'
+                                : '说明'
+                        "
+                        :dot="false"
+                      />
+                    </div>
+                    <div class="small" style="color: var(--text-secondary)">{{ item.message }}</div>
+                    <div v-if="item.action" class="tiny" style="color: var(--accent-ink)">{{ item.action }}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 保存条 -->
+        <div v-if="dirty" class="save-bar">
+          <span class="small">
+            有 {{ changes.length }} 项修改未保存
+            <span v-if="fieldError" class="tiny" style="color: var(--danger-ink)">
+              · {{ fieldError.message }}
+            </span>
+          </span>
+          <div class="row right">
+            <button class="btn secondary" :disabled="saving" @click="discard">放弃</button>
+            <button class="btn primary" :disabled="saving" @click="save">
+              <Loader2 v-if="saving" :size="14" class="spin" />
+              <Save v-else :size="14" />
+              {{ saving ? "保存中…" : "保存设置" }}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.settings {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.settings-layout {
+.settings-fields {
   display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
-  gap: 18px;
-  align-items: start;
+}
+.settings-fields .field {
+  padding: 16px 0;
+}
+.settings-fields .field:first-child { padding-top: 0; }
+.settings-fields .field:last-child { padding-bottom: 0; }
+.settings-fields .field + .field { border-top: 1px solid var(--border); }
+.settings-fields .row label { font-weight: 550; }
+@container page (min-width: 850px) {
+  .settings-fields .field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+    gap: 4px 28px;
+    align-items: center;
+  }
+  .settings-fields .field > :nth-child(2) {
+    grid-area: 1 / 2 / span 2;
+  }
+  .settings-fields .switch { justify-self: end; }
+  .settings-fields .field .btn { justify-self: start; }
 }
 
-.settings-main {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-}
-
-.settings-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: var(--r3);
-  background: var(--surface);
+.save-bar {
   position: sticky;
-  top: calc(var(--topbar) + 12px);
-}
-
-.settings-nav button {
-  justify-content: flex-start;
-  height: 34px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: var(--r2);
-  background: transparent;
-  font-size: 12px;
-  color: var(--ink2);
-}
-
-.settings-nav button:hover:not(:disabled) {
-  background: var(--surface2);
-  border-color: transparent;
-  box-shadow: none;
-}
-
-.settings-nav button.selected {
-  background: var(--navy-soft);
-  color: var(--navy);
-  font-weight: 600;
-  box-shadow: inset 2px 0 0 var(--navy);
-}
-
-.settings-panel {
-  border: 1px solid var(--line);
-  border-radius: var(--r3);
-  background: var(--surface);
-  overflow: hidden;
-}
-
-.panel-head {
-  padding: 16px 18px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface2);
-}
-
-.panel-head h2 {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.panel-head p {
-  margin-top: 5px;
-  font-size: var(--fs-meta);
-  color: var(--mute);
-  line-height: 1.6;
-}
-
-.panel-body {
-  padding: 18px 18px 20px;
-}
-
-.panel-body h3 {
-  margin-bottom: 14px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--line);
-  font-size: var(--fs-small);
-  font-weight: 600;
-  color: var(--ink2);
-}
-
-.panel-body.form-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px 22px;
-}
-
-.panel-foot {
+  bottom: 0;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 12px 18px;
-  border-top: 1px solid var(--line);
-  background: var(--surface2);
-  position: sticky;
-  bottom: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  backdrop-filter: var(--blur);
+  box-shadow: var(--shadow-md);
+  z-index: 6;
 }
-
-.settings-switch {
+.diag-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  min-width: 0;
+  gap: 8px;
 }
-
-.settings-switch .check {
-  margin-bottom: 0;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink2);
-}
-
-.settings-hint {
-  font-size: var(--fs-meta);
-  line-height: 1.6;
-  color: var(--faint);
-}
-
-.panel-body .sub-head {
-  margin-top: 20px;
-}
-
-.param-hint {
-  display: block;
-  font-size: var(--fs-meta);
-  line-height: 1.55;
-  color: var(--faint);
-}
-
-.param-hint.inline {
-  margin-left: 6px;
-  display: inline;
-}
-
-.settings-feedback {
-  font-size: var(--fs-meta);
-  color: var(--ok);
-}
-
-.settings-feedback.failed {
-  color: var(--danger);
-}
-
-.settings-backup {
-  border: 1px solid var(--line);
-  border-radius: var(--r3);
-  background: var(--surface);
-  overflow: hidden;
-}
-
-.settings-backup > summary {
+.diag-row {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 12px 16px;
-  color: var(--ink2);
-  font-size: var(--fs-small);
-  font-weight: 500;
-  cursor: pointer;
-  list-style: none;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
 }
-
-.settings-backup > summary::-webkit-details-marker {
-  display: none;
+.diag-row.lvl-error {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+  background: var(--danger-soft);
 }
-
-.settings-backup > summary::before {
-  content: "+";
-  font-family: var(--font-num);
-  color: var(--faint);
+.diag-row.lvl-warning {
+  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+  background: var(--warning-soft);
 }
-
-.settings-backup[open] > summary::before {
-  content: "−";
+.diag-icon {
+  flex: none;
+  margin-top: 2px;
 }
-
-.settings-backup[open] > summary {
-  border-bottom: 1px solid var(--line);
+.diag-row.lvl-error .diag-icon {
+  color: var(--danger-ink);
 }
-
-.settings-backup > summary:hover {
-  background: var(--surface2);
+.diag-row.lvl-warning .diag-icon {
+  color: var(--warning-ink);
 }
-
-.settings-backup-hint {
-  margin: 12px 16px 0;
-  font-size: var(--fs-meta);
-  color: var(--mute);
-}
-
-.settings-backup .button-row {
-  margin: 10px 16px 16px;
-}
-
-@media (max-width: 1080px) {
-  .settings-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .settings-nav {
-    position: static;
-    flex-direction: row;
-    flex-wrap: wrap;
-  }
-
-  .panel-body.form-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.diag-row.lvl-ok .diag-icon {
+  color: var(--success-ink);
 }
 </style>

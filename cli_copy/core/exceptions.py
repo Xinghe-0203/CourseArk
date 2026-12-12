@@ -44,3 +44,45 @@ class AntispiderException(Exception):
 
     def __str__(self):
         return f"反爬虫检测: {self.detail} (URL: {self.url})"
+
+
+# 网络类错误的识别：UI 与日志只说人话，不再把 urllib3 堆栈当任务原因
+_NETWORK_MARKERS = (
+    'getaddrinfo failed', 'failed to resolve', 'name resolution',
+    'name or service not known', 'max retries exceeded',
+    'connection refused', 'connection reset', 'connection aborted',
+    'connect timeout', 'read timeout', 'timed out', 'proxy error', 'proxyerror',
+    'ssleoferror', 'unexpected_eof_while_reading', 'eof occurred in violation of protocol',
+    '网络连接失败', '网络错误', '无法解析学习通', '无法连接学习通',
+)
+_DNS_MARKERS = (
+    'getaddrinfo failed', 'failed to resolve', 'name resolution',
+    'name or service not known', 'errno 11001', 'errno 11002', 'dns',
+)
+
+
+def is_network_error(error) -> bool:
+    text = str(error or '').lower()
+    return any(marker in text for marker in _NETWORK_MARKERS)
+
+
+def is_dns_error(error) -> bool:
+    text = str(error or '').lower()
+    return any(marker in text for marker in _DNS_MARKERS)
+
+
+def network_error_message(error) -> str:
+    if is_dns_error(error):
+        return ("网络连接失败：无法解析学习通域名（DNS 失败）。"
+                "请检查网络、DNS 或代理设置，恢复后重新执行")
+    return "网络连接失败：无法连接学习通服务器。请检查网络或代理设置，恢复后重新执行"
+
+
+class NetworkException(Exception):
+    """网络中断导致无法继续：保留已完成部分，停止把剩余任务点逐个记成失败。"""
+
+    def __init__(self, detail: str = "网络连接失败"):
+        self.detail = detail
+
+    def __str__(self):
+        return self.detail

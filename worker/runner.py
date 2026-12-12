@@ -17,6 +17,8 @@ import json
 import os
 import signal
 import sys
+import threading
+import time
 import traceback
 
 # ============================================================
@@ -30,8 +32,17 @@ for path in (CLI_COPY, WEBUI_ROOT):
         sys.path.insert(0, path)
 
 from core import runtime  # noqa: E402
+from core.exceptions import is_network_error, network_error_message  # noqa: E402
 from app import paths as webui_paths  # noqa: E402
 from worker import common  # noqa: E402
+
+
+def humanize_error(exc) -> str:
+    """DNS/连接类错误只给用户可执行的结论；其它异常保持原样。"""
+    text = str(exc or "").strip()
+    if is_network_error(text):
+        return network_error_message(text)
+    return text or exc.__class__.__name__
 
 FEATURE_LABELS = {
     "course_all": "一键完成课程任务",
@@ -53,7 +64,13 @@ class TaskAborted(Exception):
 # ============================================================
 
 class TaskStatsUI:
-    """把 CLI 的 ui 回调转换为任务统计与进度事件"""
+    """把 CLI 的 ui 回调转换为任务统计与进度事件。
+
+    计数按「完成一个任务点就上报一次」：任务运行过程中，总览的今日统计与任务
+    详情的「任务点完成」持续增加，不再等整门课跑完才一次性落库（长课程会在
+    几小时里一直显示 0，看起来像不会计数）。视频批量在 as_completed 循环里
+    计数（单线程），其它回调可能来自并发线程，统一用锁保护并保证快照顺序。
+    """
 
     def __init__(self, sink: "runtime.EventSink"):
         self.sink = sink
@@ -62,6 +79,7 @@ class TaskStatsUI:
             "questions": 0, "cache_hits": 0, "llm_calls": 0,
             "random_answers": 0, "submit_ok": 0, "submit_fail": 0,
         }
+        self._lock = threading.Lock()
         self._chapter_total = 0
 
     # --- 课程/章节进度 ---
@@ -77,37 +95,40 @@ class TaskStatsUI:
         self._flush_progress()
 
     def task_already_done(self, task_name, task_type=""):
-        self.stats["already_done"] += 1
-        self.stats["skipped"] += 0
+        self._bump(already_done=1)
 
     # --- 计数 ---
     def count_success(self, n=1):
-        self.stats["success"] += n
+        self._bump(success=n)
 
     def count_failed(self, n=1):
-        self.stats["failed"] += n
+        self._bump(failed=n)
 
     def count_skipped(self, n=1):
-        self.stats["skipped"] += n
+        self._bump(skipped=n)
 
     def record_course_result(self, success, failed, already_done=0):
-        self.stats["success"] += int(success or 0)
-        self.stats["failed"] += int(failed or 0)
-        self.stats["already_done"] += int(already_done or 0)
-        self._flush_progress()
+        self._bump(success=int(success or 0), failed=int(failed or 0),
+                   already_done=int(already_done or 0))
 
     def record_exam_result(self, questions, cache, llm, random_answers,
                            submit_ok, submit_fail):
-        self.stats["questions"] += int(questions or 0)
-        self.stats["cache_hits"] += int(cache or 0)
-        self.stats["llm_calls"] += int(llm or 0)
-        self.stats["random_answers"] += int(random_answers or 0)
-        self.stats["submit_ok"] += int(submit_ok or 0)
-        self.stats["submit_fail"] += int(submit_fail or 0)
-        self._flush_progress()
+        self._bump(questions=int(questions or 0), cache_hits=int(cache or 0),
+                   llm_calls=int(llm or 0), random_answers=int(random_answers or 0),
+                   submit_ok=int(submit_ok or 0), submit_fail=int(submit_fail or 0))
+
+    def _bump(self, **deltas):
+        with self._lock:
+            for key, delta in deltas.items():
+                self.stats[key] = int(self.stats.get(key, 0) or 0) + int(delta or 0)
+            # 快照在锁内发出：并发回调时事件顺序与计数顺序一致，前端不会看到倒退
+            self.sink.emit("task_progress", "任务统计更新", stage="progress",
+                           payload=dict(self.stats))
 
     def _flush_progress(self):
-        self.sink.emit("task_progress", "任务统计更新", stage="progress", payload=dict(self.stats))
+        with self._lock:
+            self.sink.emit("task_progress", "任务统计更新", stage="progress",
+                           payload=dict(self.stats))
 
 
 # ============================================================
@@ -135,30 +156,38 @@ def setup_logging(sink: "runtime.EventSink", task: dict = None):
             level = raw
     common.setup_common_logging(
         sink, level=level,
-        extra_filter=lambda record: not record['extra'].get('instant_probe'),
+        # 「快速完成」探测期间：loguru 与 runtime.logger 的日志都不产出
+        extra_filter=lambda record: (
+            not record['extra'].get('instant_probe')
+            and not runtime.in_log_context('instant_probe')
+        ),
     )
 
 
-def add_file_logger(log_dir: str, task_id: str, retention_days: int = None):
-    """文件日志（仅 WebUI 数据目录）；retention 读设置 log_retention_days"""
-    from loguru import logger
-
+def prune_task_logs(log_dir: str, retention_days=None) -> None:
+    """启动新任务时顺手清理超过保留期的旧任务日志（与设置 log_retention_days 一致）。"""
+    if not log_dir:
+        return
     try:
+        days = int(retention_days) if retention_days is not None else 7
+    except (TypeError, ValueError):
         days = 7
-        if isinstance(retention_days, int) and 1 <= retention_days <= 3650:
-            days = retention_days
-        os.makedirs(log_dir, exist_ok=True)
-        logger.add(
-            os.path.join(log_dir, f"{task_id}.log"),
-            format="{time:YYYY-MM-DD HH:mm:ss} | {level:<8} | {name}:{function}:{line} - {message}",
-            level="DEBUG",
-            rotation="10 MB",
-            retention=f"{days} days",
-            encoding="utf-8",
-            filter=lambda record: not record['extra'].get('instant_probe'),
-        )
-    except Exception as exc:  # 日志文件失败不应影响任务
-        logger.debug(f"创建任务日志文件失败: {exc}")
+    if days <= 0:
+        return
+    cutoff = time.time() - days * 86400
+    try:
+        names = os.listdir(log_dir)
+    except OSError:
+        return
+    for name in names:
+        if not (name.endswith(".log") or name.endswith(".log.1")):
+            continue
+        path = os.path.join(log_dir, name)
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            continue
 
 
 def build_config(task: dict) -> dict:
@@ -244,7 +273,8 @@ def run_feature(user, course, task: dict, ui: TaskStatsUI, sink) -> dict:
 
     if feature == "video":
         from functions.deal_video import DealVideo
-        dv = DealVideo(user, course, sink)
+        # ui 传进视频批量：每个视频完成就计数（不再等整批跑完才上报一次）
+        dv = DealVideo(user, course, sink, ui)
         videos = dv.get_videos()
         if not videos:
             sink.info(f"课程'{course.course_name}'没有待刷取的视频")
@@ -253,8 +283,7 @@ def run_feature(user, course, task: dict, ui: TaskStatsUI, sink) -> dict:
         runtime.emit('work_plan', '视频范围已读取', stage='video', payload={
             'sealed': True})
         tasks = [{"video": v, "mode": video_params.get("mode", "hybrid")} for v in videos]
-        result = dv.batch_run_videos(tasks, int(video_params.get("max_workers", 8)))
-        ui.record_course_result(result["success"], result["failed"], 0)
+        dv.batch_run_videos(tasks, int(video_params.get("max_workers", 8)))
         return {}
 
     if feature == "learn_count":
@@ -344,18 +373,20 @@ def main() -> int:
         return 2
 
     task = load_task(sys.argv[1])
-    sink = runtime.EventSink(task_id=task["task_id"])
+    log_dir = str(task.get("log_dir") or "")
+    log_path = os.path.join(log_dir, f"{task['task_id']}.log") if log_dir else ""
+    # 文件日志跟着事件通道写（EventSink），不再依赖没人调用的 loguru 文件 sink
+    sink = runtime.EventSink(task_id=task["task_id"], file_path=log_path)
     runtime.set_sink(sink)
     runtime.set_control(runtime.ControlState(task["control_path"], sink=sink))
 
     setup_logging(sink, task)
-    add_file_logger(task.get("log_dir", ""), task["task_id"],
-                    retention_days=task.get("log_retention_days"))
+    prune_task_logs(log_dir, task.get("log_retention_days"))
 
     ui = TaskStatsUI(sink)
 
     from loguru import logger
-    from core.exceptions import AntispiderException, LoginException
+    from core.exceptions import AntispiderException, LoginException, NetworkException
 
     sink.emit("worker_started",
               f"Worker 启动 | 功能: {FEATURE_LABELS.get(task['feature'], task['feature'])}",
@@ -407,20 +438,26 @@ def main() -> int:
         sink.emit("task_failed", f"触发反爬虫验证: {exc}", level="error", stage="finish",
                   payload={"stats": dict(ui.stats)})
         return 1
+    except NetworkException as exc:
+        sink.emit("task_failed", humanize_error(exc), level="error", stage="finish",
+                  payload={"stats": dict(ui.stats)})
+        return 1
     except LoginException as exc:
-        sink.emit("login_failed", f"登录失败: {exc}", level="error", stage="login")
-        sink.emit("task_failed", f"登录失败: {exc}", level="error", stage="finish")
+        message = humanize_error(exc)
+        sink.emit("login_failed", f"登录失败: {message}", level="error", stage="login")
+        sink.emit("task_failed", f"登录失败: {message}", level="error", stage="finish")
         return 1
     except KeyboardInterrupt:
         sink.emit("task_stopped", "任务被中断", level="warning", stage="finish")
         return 3
     except Exception as exc:
         detail = traceback.format_exc()
+        message = humanize_error(exc)
         try:
-            logger.error(f"任务异常退出: {exc}\n{detail}")
+            logger.error(f"任务异常退出: {message}\n{detail}")
         except Exception:
             pass
-        sink.emit("task_failed", f"任务异常: {exc}", level="error", stage="finish",
+        sink.emit("task_failed", f"任务异常: {message}", level="error", stage="finish",
                   payload={"traceback": detail[-2000:]})
         return 1
     finally:
@@ -432,6 +469,7 @@ def main() -> int:
         except Exception:
             pass
         sink.emit("worker_exit", "Worker 进程退出", stage="finish")
+        sink.close()
 
 
 if __name__ == "__main__":

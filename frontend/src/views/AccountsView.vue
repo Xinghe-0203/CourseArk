@@ -1,663 +1,333 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import {
+  AlertTriangle,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  LogIn,
+  Pencil,
   Plus,
   RefreshCw,
-  ExternalLink,
-  Pencil,
+  ShieldCheck,
   Trash2,
-  BookOpen,
   Users,
 } from "lucide-vue-next";
-import { state, act } from "../store";
-import { request } from "../api";
-import type { Account, Course } from "../types";
-import ModalShell from "../components/ModalShell.vue";
-import ConfirmDialog from "../components/ConfirmDialog.vue";
-import { missionState, missionTotals } from "../mission";
-import { date, loginState } from "../format";
-const edit = ref<Partial<Account> | null>(null),
-  password = ref(""),
-  courses = ref<Course[]>([]),
-  showCourses = ref<Account | null>(null),
-  remove = ref<Account | null>(null),
-  clearingSession = ref<Account | null>(null);
-const missionFor = (course: Course) =>
-  missionState(course, showCourses.value?.syncing);
-/** 课程弹窗顶部合计：给用户一个「这门课还剩多少任务点」的总数，而不是逐门心算。 */
-const courseTotals = computed(() => missionTotals(courses.value));
-/** 登录状态：接口一直返回 login_state / last_error，但界面此前只显示「登录时自动验证」。 */
-const loginOf = (account: Account) => loginState(account);
-async function inspect(a: Account) {
+import { api, describeError } from "../api";
+import { act, refresh, state } from "../store";
+import { toast } from "../services/toast";
+import { confirm } from "../services/confirm";
+import { date, loginState, shortStamp } from "../format";
+import AccountDialog from "../components/account/AccountDialog.vue";
+import Callout from "../components/ui/Callout.vue";
+import EmptyState from "../components/ui/EmptyState.vue";
+import StatusPill from "../components/ui/StatusPill.vue";
+import type { Account } from "../types";
+
+const dialogOpen = ref(false);
+const editing = ref<Account | null>(null);
+
+const accounts = computed(() => state.accounts);
+const storage = computed(() => state.accountsStorage);
+const verifyBusy = ref("");
+const openBusy = ref("");
+
+function addAccount() {
+  editing.value = null;
+  dialogOpen.value = true;
+}
+
+function editAccount(account: Account) {
+  editing.value = account;
+  dialogOpen.value = true;
+}
+
+async function verifyLogin(account: Account) {
+  verifyBusy.value = account.id;
   await act(
-    "courses-" + a.id,
-    async () => {
-      courses.value = (
-        await request<{ items: Course[] }>(`/accounts/${a.id}/courses`)
-      ).items;
-      showCourses.value = a;
-    },
-    "课程列表已读取",
+    "verify-" + account.id,
+    () => api.accounts.session(account.id),
+    (result: { started: boolean; reason: string }) =>
+      result.started ? "已开始验证登录，几秒后状态会更新" : result.reason || "验证登录没有开始",
+  );
+  verifyBusy.value = "";
+}
+
+async function syncCourses(account: Account) {
+  await act(
+    "sync-" + account.id,
+    () => api.accounts.sync(account.id),
+    (result: { started: boolean; reason: string }) =>
+      result.started ? "已开始同步课程" : result.reason || "同步没有开始",
   );
 }
-function clearSession() {
-  const account = clearingSession.value;
-  clearingSession.value = null;
-  if (!account) return;
-  act(
-    "clear-session-" + account.id,
-    () => request(`/accounts/${account.id}/session`, "DELETE"),
-    "登录缓存已清除",
+
+async function openChaoxing(account: Account) {
+  openBusy.value = account.id;
+  try {
+    const result = await api.accounts.openChaoxing(account.id);
+    toast.success(result.note || "已在浏览器中打开学习通");
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    openBusy.value = "";
+  }
+}
+
+async function dropSession(account: Account) {
+  const ok = await confirm({
+    title: "清除登录缓存",
+    message: `将删除「${account.label || account.username_masked}」在本机保存的学习通登录 Cookie。下次做任务需要重新登录。`,
+    confirmText: "清除缓存",
+    danger: true,
+  });
+  if (!ok) return;
+  await act("drop-session-" + account.id, () => api.accounts.dropSession(account.id), "已清除登录缓存");
+}
+
+async function toggleEnabled(account: Account, enabled: boolean) {
+  await act(
+    "toggle-" + account.id,
+    () => api.accounts.update(account.id, { enabled }),
+    enabled ? "已启用这个账号" : "已停用这个账号（不会再为它创建任务）",
   );
 }
-function save() {
-  const a = edit.value;
-  if (!a) return;
-  const body = {
-    label: a.label,
-    username: a.username,
-    enabled: a.enabled,
-    ...(password.value ? { password: password.value } : {}),
-  };
-  act(
-    "save-account",
-    async () => {
-      await request(
-        a.id ? `/accounts/${a.id}` : "/accounts",
-        a.id ? "PATCH" : "POST",
-        body,
-      );
-      edit.value = null;
-      password.value = "";
-    },
-    "账号已保存",
-  );
+
+async function remove(account: Account) {
+  const ok = await confirm({
+    title: "删除账号",
+    message: `将删除「${account.label || account.username_masked}」及其登录信息。已创建的历史任务记录会保留，但不再能重新执行这个账号的任务。`,
+    confirmText: "删除账号",
+    danger: true,
+  });
+  if (!ok) return;
+  await act("delete-" + account.id, () => api.accounts.remove(account.id), "账号已删除");
 }
+
+async function recover() {
+  const ok = await confirm({
+    title: "从备份恢复账号",
+    message: "将用最近的完好备份覆盖损坏的账号文件；损坏的文件会另存保留，方便事后人工找回。",
+    confirmText: "从备份恢复",
+  });
+  if (!ok) return;
+  await act("accounts-recover", () => api.accounts.recover(), "已从备份恢复账号列表");
+}
+
+const sessionText = (account: Account): string => {
+  const session = account.session || {};
+  if (session.fetching) return "正在获取会话…";
+  if (session.has_session) {
+    return session.fresh
+      ? `已保存（${date(session.saved_at)}）`
+      : `可能过期（${date(session.saved_at)}）`;
+  }
+  return "未保存";
+};
+
+const lastResult = (account: Account): string => {
+  const result = account.session?.last_result;
+  if (!result || !result.message) return "";
+  return String(result.message);
+};
 </script>
+
 <template>
-  <div class="accounts">
-    <div class="section-heading">
-      <div>
-        <h2>账号</h2>
-        <p class="muted">
-          {{ state.accounts.length }} 个账号 · 凭据仅供本机后台使用
-        </p>
-      </div>
-      <button
-        class="primary"
-        @click="
-          edit = { label: '', username: '', enabled: true };
-          password = '';
-        "
-      >
-        <Plus :size="15" />添加账号
-      </button>
-    </div>
-
-    <div v-if="state.accounts.length" class="accounts-list">
-      <div class="accounts-head" aria-hidden="true">
-        <span>账号</span><span>课程</span><span>登录</span><span>操作</span>
-      </div>
-      <article v-for="a in state.accounts" :key="a.id" class="account-row">
-        <div class="account-id">
-          <span class="avatar">{{ (a.label || a.username).slice(0, 1) }}</span>
-          <div>
-            <b>{{ a.label || a.username }}</b>
-            <small>{{ a.username_masked || a.username }}</small>
-            <span v-if="a.display_name" class="account-nickname"
-              >平台昵称 {{ a.display_name }}</span
-            >
-          </div>
-          <span :class="['status', loginOf(a).tone]"
-            ><i />{{ loginOf(a).text }}</span
-          >
-          <span
-            v-if="!a.enabled"
-            class="status stopped account-disabled"
-            ><i />已停用</span
-          >
-        </div>
-        <div class="account-courses">
-          <b class="num">{{ a.course_count }}</b>
-          <small>门已同步课程</small>
-          <button class="text-link" @click="inspect(a)">查看课程</button>
-          <p v-if="a.syncing" class="account-sync-line">正在同步课程…</p>
-          <p
-            v-else-if="a.last_sync_status"
-            :class="['account-sync-line', { 'is-failed': a.last_sync_status === 'failed' }]"
-          >
-            课程同步{{ a.last_sync_status === "failed" ? "失败" : "成功"
-            }}<template v-if="typeof a.last_sync_at === 'number'"
-              >· {{ date(a.last_sync_at) }}</template
-            >
-          </p>
-          <p v-else class="account-sync-line">还没有同步过课程</p>
-        </div>
-        <div class="account-session">
-          <p
-            class="account-note"
-            :class="{ 'is-failed': loginOf(a).key === 'failed' }"
-          >
-            {{
-              a.session?.fetching
-                ? "正在获取登录缓存…"
-                : loginOf(a).key === "failed"
-                  ? "密码登录失败，需要重新验证"
-                  : a.session?.has_session && a.session?.fresh
-                    ? "登录缓存可用，执行任务时无需密码"
-                    : loginOf(a).key === "ok"
-                      ? "已通过密码登录，缓存过期后会自动重登"
-                      : "还没有登录过，首次执行任务时自动验证"
-            }}
-          </p>
-          <p
-            v-if="loginOf(a).reason"
-            class="account-error"
-            :title="a.last_error"
-          >
-            {{ loginOf(a).reason }}
-          </p>
-          <small v-if="a.last_login_at" class="account-login-when"
-            >最近登录 {{ a.last_login_at.replace("T", " ") }}</small
-          >
-          <details class="advanced">
-            <summary>登录状态与缓存</summary>
-            <p>
-              登录缓存：{{
-                a.session?.has_session && a.session?.fresh ? "可用" : "未准备"
-              }}
-              {{ a.session?.fetching ? " · 正在获取" : "" }}
-            </p>
-            <p v-if="a.session?.last_result?.message">
-              最近结果：{{ a.session.last_result.ok ? "" : "失败 · "
-              }}{{ a.session.last_result.message }}
-            </p>
-            <div class="button-row">
-              <button
-                class="small"
-                @click="
-                  act(
-                    'session-' + a.id,
-                    () => request(`/accounts/${a.id}/session`, 'POST'),
-                    '登录缓存获取已开始',
-                  )
-                "
-              >
-                更新登录缓存</button
-              ><button
-                class="small"
-                :disabled="state.busy.has('clear-session-' + a.id)"
-                @click="clearingSession = a"
-              >
-                清除缓存
-              </button>
-            </div>
-          </details>
-        </div>
-        <div class="account-actions">
-          <button
-            :disabled="a.syncing || state.busy.has('sync-' + a.id)"
-            @click="
-              act(
-                'sync-' + a.id,
-                () => request(`/accounts/${a.id}/sync`, 'POST'),
-                '课程同步已开始',
-              )
-            "
-          >
-            <RefreshCw :size="14" />{{ a.syncing ? "同步中" : "同步课程" }}</button
-          ><button
-            :disabled="a.session?.fetching || state.busy.has('open-' + a.id)"
-            @click="
-              act(
-                'open-' + a.id,
-                () => request(`/accounts/${a.id}/open-chaoxing`, 'POST'),
-                '学习通已打开',
-              )
-            "
-          >
-            <ExternalLink :size="14" />打开学习通</button
-          ><button
-            class="icon-button"
-            aria-label="编辑账号"
-            title="编辑账号"
-            @click="
-              edit = { ...a };
-              password = '';
-            "
-          >
-            <Pencil :size="14" /></button
-          ><button
-            class="icon-button"
-            aria-label="删除账号"
-            title="删除账号"
-            @click="remove = a"
-          >
-            <Trash2 :size="14" />
-          </button>
-        </div>
-      </article>
-    </div>
-
-    <div v-if="!state.accounts.length" class="empty">
-      <Users :size="28" />
-      <h3>还没有账号</h3>
-      <p>添加学习通账号后可以同步课程、创建学习任务；密码只保存在本机后台。</p>
-      <button
-        class="primary"
-        @click="
-          edit = { label: '', username: '', enabled: true };
-          password = '';
-        "
-      >
-        <Plus :size="15" />添加第一个账号
-      </button>
-    </div>
-
-    <ModalShell
-      v-if="edit"
-      :title="edit.id ? '编辑账号' : '添加账号'"
-      @close="edit = null"
-      ><form @submit.prevent="save">
-        <label class="field"
-          >账号备注<input
-            v-model="edit.label"
-            placeholder="例如：我的学习账号"
-            maxlength="64" /></label
-        ><label class="field"
-          >学习通账号<input
-            v-model="edit.username"
-            required
-            minlength="5"
-            maxlength="32"
-            autocomplete="username" /></label
-        ><label class="field"
-          >{{ edit.id ? "新密码（留空保留原密码）" : "密码"
-          }}<input
-            v-model="password"
-            type="password"
-            :required="!edit.id"
-            autocomplete="new-password"
-            maxlength="128" /></label
-        ><label class="check"
-          ><input v-model="edit.enabled" type="checkbox" />启用账号</label
-        >
-        <div class="form-actions">
-          <button type="button" @click="edit = null">取消</button
-          ><button class="primary" :disabled="state.busy.has('save-account')">
-            保存账号
-          </button>
-        </div>
-      </form></ModalShell
-    >
-    <ModalShell
-      v-if="showCourses"
-      :title="`${showCourses.label || showCourses.username}的课程`"
-      wide
-      @close="showCourses = null"
-      ><div v-if="courses.length" class="course-summary">
-        <span class="eyebrow">任务点合计</span>
-        <b class="num">{{ courseTotals.fn }} / {{ courseTotals.all || "—" }}</b>
-        <small
-          >{{ courses.length }} 门课程 ·
-          {{ courses.filter((c) => c.if_open).length }} 门可学习 ·
-          {{ courseTotals.all - courseTotals.fn > 0
-            ? `${courseTotals.all - courseTotals.fn} 个任务点待完成`
-            : "已全部完成" }}</small
-        >
-      </div>
-      <div
-        v-for="course in courses"
-        :key="course.course_id + course.class_id"
-        class="course-item"
-      >
-        <div class="course-item-main">
-          <b>{{ course.name }}</b
-          ><small>{{ course.author }} · {{ course.if_open ? "可学习" : "已关闭" }}</small>
-        </div>
-        <span :class="['course-mission', missionFor(course).tone]">{{
-          missionFor(course).text
-        }}</span>
-      </div>
-      <div v-if="!courses.length" class="empty">
-        <BookOpen :size="28" />
-        <h3>这个账号还没有课程</h3>
-        <p>弹窗打开时页面被锁住，同步按钮点不到；可以直接在这里同步。</p>
-        <div class="button-row">
-          <button
-            class="primary"
-            :disabled="state.busy.has('sync-' + showCourses.id)"
-            @click="
-              act(
-                'sync-' + showCourses.id,
-                () => request(`/accounts/${showCourses!.id}/sync`, 'POST'),
-                '课程同步已开始，完成后重新打开这里查看',
-              )
-            "
-          >
-            <RefreshCw :size="14" />立即同步课程
-          </button>
-          <button @click="showCourses = null">返回账号列表</button>
-        </div>
-      </div></ModalShell
-    >
-    <ConfirmDialog
-      v-if="clearingSession"
-      title="清除登录缓存"
-      :message="`将清除「${clearingSession.label || clearingSession.username}」保存的登录 Cookie。`"
-      hint="下次执行任务会重新用账号密码登录，不影响已同步的课程与任务记录。"
-      confirm-text="清除缓存"
-      :busy="state.busy.has('clear-session-' + clearingSession.id)"
-      @confirm="clearSession"
-      @cancel="clearingSession = null"
-    />
-    <ModalShell v-if="remove" title="删除账号" @close="remove = null"
-      ><p>
-        确认删除「{{
-          remove.label || remove.username
-        }}」？正在执行任务的账号无法删除。
-      </p>
-      <div class="form-actions">
-        <button @click="remove = null">取消</button
-        ><button
-          class="danger"
-          :disabled="state.busy.has('delete-account')"
-          @click="
-            act(
-              'delete-account',
-              async () => {
-                await request(`/accounts/${remove!.id}`, 'DELETE');
-                remove = null;
-              },
-              '账号已删除',
-            )
-          "
-        >
-          删除账号
+  <div class="stack" style="gap: 16px">
+    <Callout v-if="storage && !storage.ok" level="error" title="账号文件已损坏">
+      <span>{{ storage.problem }}</span>
+      <span class="small">
+        账号的新增、修改与删除已暂停；历史任务、课程缓存与答题缓存不受影响。
+      </span>
+      <template #actions>
+        <button v-if="storage.backup_available" class="btn sm primary" @click="recover">
+          从备份恢复（{{ storage.backup_at }}，含 {{ storage.backup_accounts }} 个账号）
         </button>
-      </div></ModalShell
-    >
+        <button class="btn sm secondary" @click="refresh">刷新状态</button>
+      </template>
+    </Callout>
+
+    <div class="row between wrap accounts-toolbar">
+      <div class="row" style="gap: 8px">
+        <Users :size="17" />
+        <span class="small muted">
+          共 {{ accounts.length }} 个
+          <template v-if="accounts.length">
+            · 已验证 {{ accounts.filter((item) => item.login_state === 'ok').length }}
+            · 登录失败 {{ accounts.filter((item) => item.login_state === 'failed').length }}
+          </template>
+        </span>
+      </div>
+      <div class="row">
+        <button class="btn sm secondary" :disabled="state.busy.has('accounts-refresh')" @click="refresh">
+          <RefreshCw :size="13" />刷新
+        </button>
+        <button class="btn sm primary" @click="addAccount">
+          <Plus :size="13" />添加账号
+        </button>
+      </div>
+    </div>
+
+    <div v-if="!accounts.length" class="card">
+      <EmptyState
+        title="还没有学习通账号"
+        hint="添加账号后，点「验证登录」确认能登录，再「同步课程」把课程列表拉下来，就可以创建任务了。"
+      >
+        <template #icon><Users :size="20" /></template>
+        <button class="btn primary" @click="addAccount">添加第一个账号</button>
+      </EmptyState>
+    </div>
+
+    <div v-else class="card">
+      <div class="table-wrap">
+        <table class="table account-table responsive-table">
+          <thead>
+            <tr>
+              <th>账号</th>
+              <th>登录状态</th>
+              <th>课程</th>
+              <th>登录缓存</th>
+              <th>启用</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="account in accounts" :key="account.id">
+              <td>
+                <span class="cell-main">{{ account.label || "（未命名）" }}</span>
+                <span class="cell-sub">{{ account.username_masked || account.username }}</span>
+                <span v-if="account.display_name" class="cell-sub">
+                  平台昵称：{{ account.display_name }}
+                </span>
+              </td>
+              <td>
+                <StatusPill :tone="loginState(account).tone" :label="loginState(account).text" />
+                <span v-if="loginState(account).reason" class="cell-sub">{{ loginState(account).reason }}</span>
+                <span v-if="lastResult(account)" class="cell-sub">{{ lastResult(account) }}</span>
+                <span v-if="account.last_login_at" class="cell-sub">
+                  上次 {{ shortStamp(account.last_login_at) }}
+                </span>
+              </td>
+              <td class="course-total">
+                <span class="num">{{ account.course_count }}</span>
+                <span class="cell-sub">
+                  <template v-if="account.syncing">同步中…</template>
+                  <template v-else-if="account.last_sync_status === 'ok'">
+                    已同步 {{ shortStamp(account.last_sync_at) }}
+                  </template>
+                  <template v-else-if="account.last_sync_status === 'failed'">同步失败</template>
+                  <template v-else>还没有同步</template>
+                </span>
+              </td>
+              <td class="session-status">
+                <span class="small">{{ sessionText(account) }}</span>
+                <button
+                  v-if="account.session?.has_session"
+                  class="btn link tiny"
+                  style="margin-top: 2px; display: block"
+                  @click="dropSession(account)"
+                >
+                  清除缓存
+                </button>
+              </td>
+              <td>
+                <label class="switch">
+                  <input
+                    type="checkbox"
+                    :checked="account.enabled"
+                    @change="toggleEnabled(account, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="track" />
+                  <span class="switch-hint">{{ account.enabled ? "启用中" : "已停用" }}</span>
+                </label>
+              </td>
+              <td>
+                <div class="row wrap" style="gap: 6px">
+                  <button
+                    class="btn sm secondary"
+                    :disabled="Boolean(account.session?.fetching) || Boolean(verifyBusy)"
+                    @click="verifyLogin(account)"
+                  >
+                    <Loader2 v-if="account.session?.fetching || verifyBusy === account.id" :size="13" class="spin" />
+                    <LogIn v-else :size="13" />验证登录
+                  </button>
+                  <button class="btn sm secondary" :disabled="account.syncing" @click="syncCourses(account)">
+                    <RefreshCw :size="13" :class="{ spin: account.syncing }" />同步课程
+                  </button>
+                  <button
+                    class="btn sm ghost"
+                    :disabled="openBusy === account.id"
+                    title="在本机打开一个浏览器窗口（已注入登录态）"
+                    @click="openChaoxing(account)"
+                  >
+                    <ExternalLink :size="13" />打开学习通
+                  </button>
+                  <button class="icon-btn" title="编辑账号" aria-label="编辑账号" @click="editAccount(account)">
+                    <Pencil :size="14" />
+                  </button>
+                  <button class="icon-btn danger" title="删除账号" aria-label="删除账号" @click="remove(account)">
+                    <Trash2 :size="14" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-3 small muted">
+      <div class="row" style="align-items: flex-start; gap: 6px">
+        <KeyRound :size="14" />
+        <span>账号密码只保存在本机 data/accounts.json（明文），不会上传到任何服务器。</span>
+      </div>
+      <div class="row" style="align-items: flex-start; gap: 6px">
+        <ShieldCheck :size="14" />
+        <span>「验证登录」只用账号密码换取登录态，不做任何刷课动作。</span>
+      </div>
+      <div class="row" style="align-items: flex-start; gap: 6px">
+        <AlertTriangle :size="14" />
+        <span>平台要求人机验证时任务会安全停止，本程序不会尝试绕过。</span>
+      </div>
+    </div>
+
+    <AccountDialog v-if="dialogOpen" :account="editing" @close="dialogOpen = false" />
   </div>
 </template>
 
 <style scoped>
-.accounts {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
+.account-table {
+  table-layout: fixed;
+  overflow-wrap: anywhere;
 }
-
-.accounts-list {
-  border: 1px solid var(--line);
-  border-radius: var(--r3);
-  background: var(--surface);
-  overflow: hidden;
-}
-
-.accounts-head,
-.account-row {
-  display: grid;
-  grid-template-columns:
-    minmax(0, 1.1fr) minmax(0, 0.8fr) minmax(0, 1.3fr) auto;
-  gap: 14px;
-  align-items: start;
-  padding: 0 12px;
-}
-
-.accounts-head {
-  height: 34px;
-  align-items: center;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface2);
-  font-size: 10.5px;
-  letter-spacing: 0.06em;
-  color: var(--faint);
-}
-
-.account-row {
-  padding: 15px 14px;
-  border-bottom: 1px solid var(--line);
-}
-
-.account-row:last-child {
-  border-bottom: 0;
-}
-
-.account-id {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 4px 10px;
-  align-items: center;
-}
-
-.account-id > div {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-}
-
-.account-id b {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.account-id small {
-  font-size: 11.5px;
-  color: var(--mute);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.account-id .status {
-  grid-column: 2;
-  justify-self: start;
-  margin-top: 3px;
-}
-
-.account-id .account-disabled {
-  grid-column: 3;
-  grid-row: 1;
-  align-self: start;
-}
-
-.account-nickname {
-  font-size: 10.5px;
-  color: var(--faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.account-error {
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--danger-ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.account-note.is-failed {
-  color: var(--danger-ink);
-}
-
-.account-login-when {
-  font-family: var(--font-num);
-  font-size: 10.5px;
-  color: var(--faint);
-}
-
-.account-sync-line.is-failed {
-  color: var(--danger-ink);
-}
-
-/* 课程弹窗：合计条 + 每门课右侧任务点徽标 */
-.course-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 10px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--r2);
-  background: var(--surface2);
-}
-
-.course-summary b {
-  font-size: 16px;
-  font-weight: 500;
-  color: var(--ink);
-}
-
-.course-summary small {
-  font-size: 11px;
-  color: var(--mute);
-}
-
-.course-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--line);
-}
-
-.course-item:last-child {
-  border-bottom: 0;
-}
-
-.course-item-main {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.course-item-main b {
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.course-item-main small {
-  font-size: 11px;
-  color: var(--mute);
-}
-
-.course-mission {
-  flex: 0 0 auto;
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
-.course-mission.ok {
-  color: var(--ok);
-}
-
-.course-mission.pending {
-  color: var(--warn-ink);
-}
-
-.course-mission.muted {
-  color: var(--faint);
-}
-
-.account-courses {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 8px;
-  min-width: 0;
-}
-
-.account-courses b {
-  font-family: var(--font-num);
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--ink);
-}
-
-.account-courses small {
-  font-size: 11px;
-  color: var(--mute);
-}
-
-.account-courses .text-link {
-  margin-left: 2px;
-}
-
-.account-sync-line {
-  width: 100%;
-  font-size: 11px;
-  color: var(--faint);
-}
-
-.account-session {
-  display: grid;
-  gap: 7px;
-  min-width: 0;
-}
-
-.account-note {
-  font-size: 11.5px;
-  color: var(--mute);
-}
-
-.account-session .advanced {
-  margin-top: 0;
-  border: 0;
-  background: transparent;
-  overflow: visible;
-}
-
-.account-session .advanced > summary {
-  width: fit-content;
-  padding: 0;
-  font-size: 11px;
-  color: var(--navy2);
-}
-
-.account-session .advanced > summary:hover {
-  text-decoration: underline;
-}
-
-.account-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-}
-
-.account-actions button {
-  height: 26px;
-  padding: 0 8px;
-  font-size: 11.5px;
-}
-
-.account-actions .icon-button {
-  width: 26px;
-  padding: 0;
-  border-color: var(--line);
-}
-
-@media (max-width: 1080px) {
-  .accounts-head {
-    display: none;
+.account-table th:first-child { width: 18%; }
+.account-table th:nth-child(2) { width: 18%; }
+.account-table th:nth-child(3) { width: 16%; }
+.account-table th:nth-child(5) { width: 128px; }
+.account-table th:last-child { width: 254px; }
+.account-table .switch { white-space: nowrap; }
+@container page (max-width: 965px) {
+  .account-table :is(th, td) {
+    padding-inline: 10px;
   }
-
-  .account-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 8px;
+  .account-table th:nth-child(5) { width: 108px; }
+  .account-table th:last-child { width: 220px; }
+}
+@container page (max-width: 779px) {
+  .account-table tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
   }
-
-  .account-actions {
-    justify-content: flex-start;
+  .account-table td:nth-child(5) { grid-area: 1 / 2; justify-self: end; }
+  .account-table td:nth-child(2), .account-table td:last-child {
+    grid-column: 1 / -1;
   }
+  .course-total::before, .session-status::before {
+    color: var(--text-muted);
+    font-size: var(--fs-sm);
+  }
+  .course-total::before { content: "课程　"; }
+  .session-status::before { content: "登录缓存　"; }
+  .account-table td:last-child .row { justify-content: flex-start; }
 }
 </style>

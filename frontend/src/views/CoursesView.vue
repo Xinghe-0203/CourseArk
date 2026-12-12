@@ -1,0 +1,440 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import {
+  BookOpen,
+  CloudDownload,
+  ExternalLink,
+  GraduationCap,
+  ListChecks,
+  Loader2,
+  LogIn,
+  Plus,
+  RefreshCw,
+  Users,
+} from "lucide-vue-next";
+import { api, describeError } from "../api";
+import { act, navigate, openCreate, openTaskDetail, state, useLiveRefresh } from "../store";
+import { toast } from "../services/toast";
+import { missionNumbers, missionTotals } from "../mission";
+import { featureLabel, features, loginState, shortStamp } from "../format";
+import { desktopBridge } from "../desktop";
+import Callout from "../components/ui/Callout.vue";
+import EmptyState from "../components/ui/EmptyState.vue";
+import ProgressBar from "../components/ui/ProgressBar.vue";
+import StatusPill from "../components/ui/StatusPill.vue";
+import type { AccountWorkspace, Course, Task } from "../types";
+
+const workspaces = ref<AccountWorkspace[]>([]);
+const loading = ref(true);
+const loadError = ref("");
+const selectedId = ref("");
+const openBusy = ref("");
+const verifyBusy = ref("");
+
+async function load() {
+  try {
+    const data = await api.workspace();
+    workspaces.value = data.items;
+    loadError.value = "";
+    if (!data.items.some((item) => item.account.id === selectedId.value)) {
+      const preferred =
+        data.items.find((item) => item.account.enabled && item.account.login_state === "ok") ||
+        data.items.find((item) => item.account.enabled) ||
+        data.items[0];
+      selectedId.value = preferred?.account.id || "";
+    }
+  } catch (error) {
+    loadError.value = describeError(error);
+  } finally {
+    loading.value = false;
+  }
+}
+
+useLiveRefresh(load);
+
+onMounted(() => {
+  if (state.createPrefill?.accountId) selectedId.value = state.createPrefill.accountId;
+});
+
+const selected = computed<AccountWorkspace | undefined>(() =>
+  workspaces.value.find((item) => item.account.id === selectedId.value),
+);
+
+const totals = computed(() =>
+  selected.value ? missionTotals(selected.value.courses) : { fn: 0, all: 0, synced: false },
+);
+
+const sessionText = computed(() => {
+  const session = selected.value?.account.session;
+  if (!session) return "";
+  if (session.fetching) return "正在获取登录会话…";
+  if (session.has_session) return session.fresh ? "登录缓存有效" : "登录缓存可能已过期";
+  return "没有登录缓存";
+});
+
+function latestTask(course: Course, feature: string): Task | undefined {
+  if (!selected.value) return undefined;
+  const same = (task: Task) =>
+    task.course_id === course.course_id && task.class_id === course.class_id;
+  return (
+    selected.value.tasks.find((task) => same(task) && task.feature === feature) ||
+    selected.value.recent.find((task) => same(task) && task.feature === feature)
+  );
+}
+
+function featureKeys(course: Course) {
+  return Object.keys(features).map((key) => ({ key, task: latestTask(course, key) }));
+}
+
+function courseTasks(course: Course): Task[] {
+  if (!selected.value) return [];
+  const same = (task: Task) =>
+    task.course_id === course.course_id && task.class_id === course.class_id;
+  return [...selected.value.tasks.filter(same), ...selected.value.recent.filter(same)];
+}
+
+async function verifyLogin() {
+  if (!selected.value) return;
+  const id = selected.value.account.id;
+  verifyBusy.value = id;
+  await act(
+    "verify-" + id,
+    () => api.accounts.session(id),
+    (result: { started: boolean; reason: string }) =>
+      result.started ? "已开始验证登录，几秒后状态会更新" : result.reason || "验证登录没有开始",
+  );
+  verifyBusy.value = "";
+}
+
+async function syncCourses() {
+  if (!selected.value) return;
+  const id = selected.value.account.id;
+  await act(
+    "sync-" + id,
+    () => api.accounts.sync(id),
+    (result: { started: boolean; reason: string }) =>
+      result.started ? "已开始同步课程" : result.reason || "同步没有开始",
+  );
+}
+
+async function openChaoxing() {
+  if (!selected.value) return;
+  const id = selected.value.account.id;
+  openBusy.value = id;
+  try {
+    const result = await api.accounts.openChaoxing(id);
+    toast.success(result.note || "已在浏览器中打开学习通");
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    openBusy.value = "";
+  }
+}
+
+async function openVerifyWindow() {
+  const bridge = desktopBridge();
+  if (!bridge || !selected.value) {
+    await openChaoxing();
+    return;
+  }
+  const account = selected.value.account;
+  let cookies: Record<string, unknown>[] = [];
+  try {
+    if (account.session?.has_session) {
+      // 把已保存的登录态注入验证窗，打开就是已登录状态
+      cookies = (await api.accounts.sessionCookies(account.id)).items;
+    }
+  } catch {
+    cookies = []; // 没有会话也能打开验证窗，用户在里面手动登录
+  }
+  const opened = await bridge.openVerify({ accountId: account.id, cookies });
+  if (!opened) {
+    toast.warning("应用内验证窗没有打开，已改用系统浏览器");
+    await openChaoxing();
+  }
+}
+
+async function verifyAndSync() {
+  await verifyLogin();
+  await syncCourses();
+}
+
+function mission(course: Course) {
+  return missionNumbers(course);
+}
+</script>
+
+<template>
+  <div class="stack" style="gap: 16px">
+    <Callout v-if="loadError" level="error" title="课程读取失败">
+      <span>{{ loadError }}</span>
+      <template #actions>
+        <button class="btn sm secondary" @click="load">重试</button>
+      </template>
+    </Callout>
+
+    <div v-if="loading && !workspaces.length" class="loading-inline" style="padding: 24px">
+      <span class="loading-dot" />正在读取账号与课程…
+    </div>
+
+    <EmptyState
+      v-else-if="!workspaces.length"
+      title="还没有账号"
+      hint="先在「账号」页添加学习通账号，验证登录并同步课程后，这里会列出每门课程的任务点与任务。"
+    >
+      <template #icon><Users :size="20" /></template>
+      <button class="btn primary" @click="navigate('accounts')">去添加账号</button>
+    </EmptyState>
+
+    <div v-else class="split">
+      <!-- 账号栏 -->
+      <aside class="rail" aria-label="账号列表">
+        <button
+          v-for="item in workspaces"
+          :key="item.account.id"
+          class="rail-item"
+          :class="{ on: item.account.id === selectedId }"
+          @click="selectedId = item.account.id"
+        >
+          <span
+            class="dot"
+            :style="{
+              width: '7px',
+              height: '7px',
+              borderRadius: '50%',
+              flex: 'none',
+              background:
+                item.account.login_state === 'ok'
+                  ? 'var(--success)'
+                  : item.account.login_state === 'failed'
+                    ? 'var(--danger)'
+                    : 'var(--text-muted)',
+            }"
+          />
+          <div class="rail-main">
+            <div class="rail-name">
+              {{ item.account.label || item.account.username_masked || item.account.username }}
+              <span v-if="!item.account.enabled" class="pill tone-muted">停用</span>
+            </div>
+            <div class="rail-sub">
+              {{ item.courses.length }} 门课程
+              <template v-if="item.counts.active || item.counts.pending">
+                · {{ item.counts.active + item.counts.pending }} 个任务
+              </template>
+              <template v-if="item.account.syncing">· 同步中</template>
+            </div>
+          </div>
+        </button>
+      </aside>
+
+      <!-- 课程面板 -->
+      <div v-if="selected" class="stack" style="gap: 14px">
+        <div class="card">
+          <div class="card-head" style="gap: 12px; flex-wrap: wrap">
+            <GraduationCap :size="16" />
+            <h2>{{ selected.account.label || selected.account.display_name || "账号" }}</h2>
+            <StatusPill
+              :tone="loginState(selected.account).tone"
+              :label="loginState(selected.account).text"
+            />
+            <span class="small muted">{{ selected.account.username_masked }}</span>
+            <span class="divider vertical" />
+            <span class="small muted">
+              {{ selected.courses.length }} 门课程 · 任务点 {{ totals.fn }}/{{ totals.all || "—" }}
+            </span>
+            <div class="right row wrap course-actions">
+              <button
+                class="btn sm secondary"
+                :disabled="Boolean(verifyBusy) || Boolean(selected.account.session?.fetching)"
+                @click="verifyLogin"
+              >
+                <Loader2
+                  v-if="verifyBusy === selected.account.id || selected.account.session?.fetching"
+                  :size="13"
+                  class="spin"
+                />
+                <LogIn v-else :size="13" />验证登录
+              </button>
+              <button class="btn sm secondary" :disabled="selected.account.syncing" @click="syncCourses">
+                <RefreshCw :size="13" :class="{ spin: selected.account.syncing }" />同步课程
+              </button>
+              <button class="btn sm ghost" :disabled="openBusy === selected.account.id" @click="openChaoxing">
+                <ExternalLink :size="13" />打开学习通
+              </button>
+              <button
+                class="btn sm primary"
+                :disabled="!selected.account.enabled"
+                @click="openCreate({ accountId: selected.account.id })"
+              >
+                <Plus :size="13" />新建任务
+              </button>
+            </div>
+          </div>
+          <div class="card-body small" style="padding-top: 10px; padding-bottom: 10px">
+            <div class="row wrap" style="gap: 12px">
+              <span class="muted">上次同步：{{ shortStamp(selected.account.last_sync_at) }}</span>
+              <span v-if="sessionText" class="muted">· {{ sessionText }}</span>
+              <span v-if="selected.account.last_sync_status === 'failed'" class="error-ink">
+                上次同步失败：{{ selected.account.last_error || "未知原因" }}
+              </span>
+              <span class="muted">任务点数来自平台，点「同步课程」刷新。</span>
+            </div>
+          </div>
+        </div>
+
+        <Callout v-if="selected.account.login_state === 'failed'" level="error" title="这个账号登录失败">
+          <span>
+            {{ selected.account.last_error || "登录失败，原因没有记录" }}
+            登录失败时任务会在开始时停下；请核对密码后点「验证登录」。
+          </span>
+          <template #actions>
+            <button class="btn sm primary" @click="verifyLogin">重新验证登录</button>
+            <button class="btn sm secondary" @click="navigate('accounts')">管理账号</button>
+          </template>
+        </Callout>
+
+        <div v-if="!selected.courses.length" class="card">
+          <EmptyState
+            title="这个账号还没有课程"
+            hint="先点「验证登录」确认账号能登录，再点「同步课程」把课程列表拉下来。"
+          >
+            <template #icon><CloudDownload :size="20" /></template>
+            <button class="btn primary" @click="verifyAndSync">验证并同步</button>
+            <button class="btn secondary" @click="syncCourses">只同步课程</button>
+          </EmptyState>
+        </div>
+
+        <div v-else class="card">
+          <div class="card-head">
+            <ListChecks :size="15" />
+            <h2>课程</h2>
+            <span class="card-caption">每门课程的任务点进度与最近任务；点击任务查看详情</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table course-table responsive-table">
+              <thead>
+                <tr>
+                  <th class="course-name">课程</th>
+                  <th class="course-progress">任务点</th>
+                  <th>最近任务</th>
+                  <th class="course-operation"></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="course in selected.courses" :key="course.course_id + course.class_id">
+                  <td>
+                    <span class="cell-main">{{ course.name }}</span>
+                    <span class="cell-sub">{{ course.author || "—" }}</span>
+                  </td>
+                  <td>
+                    <div class="row between small muted">
+                      <span class="num">{{ mission(course).fn }} / {{ mission(course).all || "—" }}</span>
+                      <span>{{ mission(course).percent }}%</span>
+                    </div>
+                    <ProgressBar
+                      :percent="mission(course).percent"
+                      :tone="mission(course).pending ? 'warning' : mission(course).all ? 'success' : 'muted'"
+                      thin
+                      style="margin-top: 4px"
+                    />
+                    <span class="cell-sub">
+                      {{ mission(course).all ? `待完成 ${mission(course).pending} 项` : "还没有同步到任务点" }}
+                    </span>
+                  </td>
+                  <td>
+                    <div class="row wrap" style="gap: 6px">
+                      <button
+                        v-for="entry in featureKeys(course)"
+                        :key="entry.key"
+                        class="task-chip"
+                        :title="entry.task ? '查看任务详情' : '这个功能还没有任务'"
+                        :disabled="!entry.task"
+                        @click="entry.task && openTaskDetail(entry.task.id)"
+                      >
+                        <span>{{ featureLabel(entry.key) }}</span>
+                        <StatusPill v-if="entry.task" :status="entry.task.status" :dot="false" />
+                        <span v-else class="tiny muted">未创建</span>
+                        <span
+                          v-if="entry.task?.progress?.percent !== null && entry.task"
+                          class="tiny muted num"
+                        >
+                          {{ entry.task.progress?.percent }}%
+                        </span>
+                      </button>
+                    </div>
+                    <span v-if="courseTasks(course).length > 3" class="cell-sub">
+                      还有 {{ courseTasks(course).length - 3 }} 条历史记录
+                    </span>
+                  </td>
+                  <td>
+                    <button
+                      class="btn sm secondary"
+                      :disabled="!course.if_open || !selected.account.enabled"
+                      :title="!course.if_open ? '课程已关闭，不能创建任务' : ''"
+                      @click="
+                        openCreate({
+                          accountId: selected.account.id,
+                          courseId: course.course_id,
+                        })
+                      "
+                    >
+                      <Plus :size="13" />创建任务
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="row small muted">
+          <BookOpen :size="13" />
+          <span>任务点数字来自平台同步；做任务时以平台为准。课程任务点、独立作业、独立考试分别创建任务。</span>
+          <button v-if="desktopBridge()" class="btn link small right" @click="openVerifyWindow">
+            在应用内打开学习通（可捕获考试地址）
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.course-table {
+  table-layout: fixed;
+}
+.task-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+}
+.task-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.task-chip:disabled {
+  border-color: transparent;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  cursor: default;
+}
+.course-name { width: 22%; }
+.course-progress { width: 23%; }
+.course-operation { width: 138px; }
+@container page (max-width: 779px) {
+  .course-actions { margin-left: 0; }
+  .course-table tbody tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .course-table td:nth-child(2),
+  .course-table td:nth-child(3) { grid-column: 1 / -1; }
+  .course-table td:last-child { grid-area: 1 / 2; }
+}
+</style>

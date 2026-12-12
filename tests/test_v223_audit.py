@@ -275,7 +275,8 @@ def test_completed_exam_field_from_params_and_units(app_client):
 
 def test_ui_settings_defaults_and_normalization():
     data = settings_module.normalize({})
-    assert data["ui"] == {"dismissed_resume_tasks": [], "completed_page_size": 30}
+    assert data["ui"] == {"dismissed_resume_tasks": [], "completed_page_size": 30,
+                         "desktop_notifications": True}
 
     data = settings_module.normalize({"ui": {
         "dismissed_resume_tasks": ["a", "a", "", None, " b ", "a", 3],

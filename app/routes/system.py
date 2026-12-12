@@ -9,16 +9,20 @@ import time
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from .. import paths
+from .. import __version__, paths
 from .. import main
 
 router = APIRouter()
 
 
 @router.get("/api/health")
-def health():
+def health(request: Request):
+    started_at = getattr(request.app.state, "started_at", None) or time.time()
     return {
         "ok": True,
+        # 版本与运行时长：界面「关于 / 环境自检」展示，排查问题时先确认跑的是哪一版
+        "version": __version__,
+        "uptime_seconds": int(max(0, time.time() - started_at)),
         "data_dir": paths.DATA_DIR,
         "source_cli_dir": paths.SOURCE_CLI_DIR,
         "source_cli_writable": False,
@@ -28,6 +32,14 @@ def health():
         "sse_subscribers": main.hub.subscriber_count(),
         "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
     }
+
+
+@router.get("/api/system/diagnostics")
+def system_diagnostics():
+    """环境自检：运行环境、AI 配置、账号、平台风控、调度与存储的逐项结论与建议。
+    只读本地状态，不访问学习通。"""
+    from .. import diagnostics
+    return diagnostics.run()
 
 
 @router.post("/api/internal/shutdown", status_code=202, include_in_schema=False)

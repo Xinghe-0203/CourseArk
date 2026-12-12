@@ -90,6 +90,7 @@ def seed():
     # 任务与事件：覆盖所有状态
     db.create_run("run-ui-1", 3, note="早间批次")
     db.create_run("run-ui-2", 3, note="午间批次")
+    db.create_run("run-ui-3", 2, note="今晚补课（含定时）")
 
     task_specs = [
         ("task-ui-1", "run-ui-1", 0, 0, "course_all", "running", "chapter",
@@ -114,6 +115,9 @@ def seed():
         ("task-ui-8", "run-ui-2", 2, 0, "exam", "succeeded", "finish",
          {"questions": 0, "cache_hits": 0, "llm_calls": 0,
           "random_answers": 0, "submit_ok": 0, "submit_fail": 0}),
+        # 排队演示：一个普通排队、一个定时开始（总览/任务页显示位次与等待原因）
+        ("task-ui-9", "run-ui-3", 4, 1, "course_all", "pending", "queue", {}),
+        ("task-ui-10", "run-ui-3", 5, 0, "independent_homework", "pending", "queue", {}),
     ]
 
     for task_id, run_id, account_index, course_index, feature, status, stage, stats in task_specs:
@@ -123,7 +127,7 @@ def seed():
         units = [{'id': f'{task_id}-u{n}', 'kind': 'video' if n%2 else 'work',
                   'name': ['第一章 · 函数与极限', '第二讲 · 连续与导数', '章节测验', '第三讲 · 微积分'][n%4]} for n in range(8)]
         work = reduce_progress({}, 'work_plan', {'units': units, 'sealed': True})
-        confirmed = 8 if status=='succeeded' else 4
+        confirmed = 0 if status == 'pending' else (8 if status == 'succeeded' else 4)
         for unit in units[:confirmed]:
             work = reduce_progress(work, 'work_result', {'id':unit['id'], 'status':'succeeded'})
         if status in ('running','paused'):
@@ -134,8 +138,10 @@ def seed():
         elif status in ('failed','interrupted'):
             # 2.2.1：中断/失败任务保留未完成单元（blocked + failed + running），
             # 供后端 unfinished_units 与前端「继续执行」提示验收。
-            work=reduce_progress(work,'work_result',{'id':units[confirmed]['id'],'status':'blocked'})
-            work=reduce_progress(work,'work_result',{'id':units[confirmed+1]['id'],'status':'failed'})
+            work=reduce_progress(work,'work_result',{'id':units[confirmed]['id'],'status':'blocked',
+                'detail':'平台显示该章节测验仍有 3 道题未提交，需要在学习通网页端核对'})
+            work=reduce_progress(work,'work_result',{'id':units[confirmed+1]['id'],'status':'failed',
+                'detail':'视频完整播放后平台仍未确认任务点完成（已重试 2 次）'})
             for unit in units[confirmed+2:confirmed+4]:
                 work=reduce_progress(work,'work_progress',{'id':unit['id'],'current':240,'total':480})
         stats['work'] = work
@@ -173,13 +179,51 @@ def seed():
                 **exam_params,
             },
             "created_at": now - 1800 + account_index * 120,
+            "not_before": (now + 3 * 3600) if task_id == "task-ui-10" else None,
         })
         db.update_task(task_id,
                        stage=stage,
                        stats_json=json.dumps(stats, ensure_ascii=False),
-                       pid=20000 + account_index,
-                       started_at=now - 1500 + account_index * 100,
-                       finished_at=None if status in ("running", "paused") else now - 300)
+                       pid=(None if status == "pending" else 20000 + account_index),
+                       started_at=(None if status == "pending" else now - 1500 + account_index * 100),
+                       finished_at=None if status in ("running", "paused", "pending") else now - 300)
+
+    # 历史记录：覆盖多账号、多课程、多结果，供「已结束」分页与筛选验收
+    history_states = ["succeeded"] * 5 + ["failed", "stopped", "interrupted"]
+    for index in range(56):
+        account_index = index % len(account_ids)
+        account = accounts.get_account(account_ids[account_index])
+        course_row = db.list_courses(account_ids[account_index])[index % 2]
+        status = history_states[index % len(history_states)]
+        feature = ["course_all", "independent_homework", "exam"][index % 3]
+        finished = now - 3600 - index * 1800
+        db.create_task({
+            "id": f"task-hist-{index:02d}",
+            "run_id": "run-hist",
+            "account_id": account["id"],
+            "account_label": account["label"],
+            "course_id": course_row["course_id"],
+            "class_id": course_row["class_id"],
+            "cpi": course_row["cpi"],
+            "course_name": course_row["name"],
+            "feature": feature,
+            "status": status,
+            "params": {},
+            "created_at": finished - 600,
+        })
+        db.update_task(
+            f"task-hist-{index:02d}",
+            stage="finish",
+            started_at=finished - 600,
+            finished_at=finished,
+            error=("登录失败: 密码错误" if status == "failed" and index % 2 else
+                   ("WebUI 重启，未找到对应的 Worker 进程" if status == "interrupted" else
+                    ("任务在开始前被停止" if status == "stopped" else ""))),
+            stats_json=json.dumps({"success": 8 + index % 5, "failed": 2 if status == "failed" else 0,
+                                   "questions": 12 + index % 7, "cache_hits": index % 6,
+                                   "submit_ok": 10 + index % 5}, ensure_ascii=False),
+        )
+    db.create_run("run-hist", 56, note="历史归档")
 
     # 事件：运行中任务写一批日志，供详情抽屉展示
     log_lines = [
@@ -206,11 +250,14 @@ def seed():
                      payload={"module": "functions/deal_course.py:120"} if event == "log" else {},
                      ts=now - 900 + index * 20)
 
-    db.add_event("task-ui-1", account_ids[0], "task_failed", "登录失败: 密码错误", level="error", stage="login")
+    db.add_event("task-ui-1", account_ids[0], "log", "请求间隔已按平台响应放慢到 1.8 秒",
+                 level="warning", stage="log")
     db.add_event("task-ui-5", account_ids[4], "task_failed",
-                 "任务异常: 连续失败10次，终止刷取", level="error", stage="finish")
+                 "任务异常: 连续失败10次，终止刷取", level="error", stage="finish",
+                 ts=now - 1800)
     db.add_event("task-ui-6", account_ids[5], "interrupted",
-                 "WebUI 重启，未找到对应的 Worker 进程", level="warning", stage="recovery")
+                 "WebUI 重启，未找到对应的 Worker 进程", level="warning", stage="recovery",
+                 ts=now - 2400)
     # 2.2.1：考试说明页触发平台安全验证而安全中止，供详情提示条验收。
     # 用 info 级 log 事件：不会顶掉 live 的 stage 兜底文案，但可被提示条与诊断日志读到。
     db.add_event("task-ui-7", account_ids[2], "log",
@@ -221,15 +268,20 @@ def seed():
     # 供后端 unfinished_units 推导「继续执行」入口与总览提示条验收。
     for task_id, account_id in (("task-ui-5", account_ids[4]),
                                 ("task-ui-6", account_ids[5])):
-        unit_ids = [f"{task_id}-u{n + 1}" for n in range(8)]
+        unit_defs = [{"id": f"{task_id}-u{n}",
+                      "name": ['第一章 · 函数与极限', '第二讲 · 连续与导数', '章节测验', '第三讲 · 微积分'][n % 4],
+                      "kind": 'video' if n % 2 else 'work'} for n in range(8)]
         db.add_event(task_id, account_id, "work_plan", "任务点计划", level="info", stage="plan",
-                     payload={"units": [{"id": uid, "name": f"任务点 {n + 1}", "kind": "video"}
-                                        for n, uid in enumerate(unit_ids)], "sealed": True},
-                     ts=now - 1500)
-        for n, uid in enumerate(unit_ids[:4]):
-            db.add_event(task_id, account_id, "work_result", f"任务点 {n + 1} 已完成",
-                         level="success", stage="video",
-                         payload={"id": uid, "status": "succeeded"}, ts=now - 1400 + n * 20)
+                     payload={"units": unit_defs, "sealed": True}, ts=now - 1500)
+        for n, unit in enumerate(unit_defs[:4]):
+            started = unit["kind"] == "video"
+            db.add_event(task_id, account_id, "work_result",
+                         "播放完成" if started else "任务点已确认",
+                         level="success", stage=unit["kind"],
+                         payload={"id": unit["id"], "name": unit["name"], "kind": unit["kind"],
+                                  "status": "succeeded",
+                                  "detail": "播放完成" if started else "任务点已确认"},
+                         ts=now - 1400 + n * 20)
 
     # 运行中任务的实时进度事件：供「运行进度小窗」与任务行摘要验收
     for offset, (name, current, total) in enumerate([

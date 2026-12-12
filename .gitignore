@@ -44,3 +44,6 @@ scratch/
 .DS_Store
 Thumbs.db
 *.db-journal
+
+# ZCode 共享会话缓存（本机工具目录）
+.zcode-share/

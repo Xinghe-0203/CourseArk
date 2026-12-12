@@ -98,7 +98,8 @@ def build_base_config(job: dict, profile: str = "task") -> dict:
             "timeout": int(llm.get("timeout", 180)),
         }
         question_bank_section = {
-            "enabled": True,
+            # 设置里的「启用答题缓存」开关：此前这里写死 True，关掉开关对任务不生效
+            "enabled": bool(job.get("question_bank_enabled", True)),
             "db_path": job["question_bank_path"],
             "auto_save": bool(job.get("question_bank_auto_save", True)),
         }

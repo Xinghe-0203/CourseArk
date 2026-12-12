@@ -27,6 +27,11 @@ FEATURE_LABELS = {
     "download": "下载课程资源",
 }
 
+# 课程页（账号 × 课程）管理的功能：一门课的任务点、作业、考试。
+# video / learn_count / download / chapter_exam 是旧版独立模块，界面不再提供入口，
+# 不计入课程页的任务与账号级批量操作。
+COURSE_FEATURES = ("course_all", "independent_homework", "exam")
+
 # 状态机允许的转换
 # v2.4.0 T4：补齐缺口——Worker 是异步进程，task_succeeded/failed/stopped 与
 # 对账终态可能落在任意中间态；pause/stop 控制命令也从非 running 态发起。
@@ -249,7 +254,9 @@ class RunCreateRequest(BaseModel):
     feature: str
     targets: List[TaskTarget] = Field(min_length=1)
     params: Dict[str, Any] = Field(default_factory=dict)
-    note: str = ""
+    note: str = Field(default="", max_length=200)
+    # 定时开始：Unix 时间戳（秒）。0 / 缺省表示创建后立即排队执行
+    not_before: float = Field(default=0, ge=0)
 
     @field_validator("feature")
     @classmethod
@@ -257,6 +264,31 @@ class RunCreateRequest(BaseModel):
         if value not in FEATURES:
             raise ValueError(f"功能类型必须是 {list(FEATURES)} 之一")
         return value
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, value):
+        return str(value or "").strip()
+
+    @field_validator("not_before")
+    @classmethod
+    def _not_before(cls, value):
+        if not value:
+            return 0
+        # 刚选完「现在」到提交之间有几秒延迟是正常的，给 1 分钟容差
+        if value < time.time() - 60:
+            raise ValueError("定时开始时间已经过去，请选择将来的时间")
+        if value > time.time() + 366 * 86400:
+            raise ValueError("定时开始时间最多只能设置到一年以内")
+        return value
+
+
+def format_schedule(stamp) -> str:
+    """定时时间戳 → 本地可读时间（事件文案与界面提示共用）"""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(stamp)))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
 
 
 def new_task_id() -> str:
@@ -296,5 +328,6 @@ def build_tasks(request: RunCreateRequest) -> tuple:
             "status": "pending",
             "params": snapshot,
             "created_at": created,
+            "not_before": request.not_before or None,
         })
     return run_id, tasks, params

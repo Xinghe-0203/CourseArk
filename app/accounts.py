@@ -3,6 +3,10 @@
 
 - 明文保存手机号与密码（用户明确的个人本地场景）
 - 原子写入：临时文件 + os.replace，避免中途崩溃损坏文件
+- 每次成功写入前，把当前完好的文件留作备份（accounts.json.bak）
+- **损坏保护**：账号文件解析失败时绝不把它当成「没有账号」再写回——那会直接
+  抹掉全部账号。此时读取返回空并记录问题，写入一律拒绝（AccountsFileError），
+  直到用户从备份恢复（见 recover_from_backup / storage_status）
 - 对 API 输出时移除密码字段，只返回 has_password
 - 删除账号不会删除历史任务、课程快照或题库内容
 """
@@ -10,6 +14,7 @@
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -19,31 +24,132 @@ from . import paths
 DEFAULT_LABEL_PREFIX = "账号"
 _lock = threading.RLock()
 
+# 最近一次读取账号文件发现的问题；空串表示文件正常。所有读写都在 _lock 内更新它。
+_problem = ""
 
-def _read_raw() -> dict:
-    if not os.path.exists(paths.ACCOUNTS_FILE):
-        return {"accounts": []}
+
+class AccountsFileError(RuntimeError):
+    """账号文件无法安全读写。写入路径抛出它以保护数据；读取路径只登记问题。"""
+
+
+def backup_file() -> str:
+    return paths.ACCOUNTS_FILE + ".bak"
+
+
+def _load(path: str):
+    """读取并校验一个账号文件：完好返回 {"accounts": [...]}，否则返回 None。"""
     try:
-        with open(paths.ACCOUNTS_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return {"accounts": []}
+        return None
     if isinstance(data, list):  # 兼容裸数组形式
         data = {"accounts": data}
     if not isinstance(data, dict):
-        return {"accounts": []}
-    data.setdefault("accounts", [])
-    if not isinstance(data["accounts"], list):
-        data["accounts"] = []
+        return None
+    items = data.get("accounts")
+    if not isinstance(items, list):
+        return None
+    # 单条账号不是对象时丢弃该条，其余照常可用
+    data["accounts"] = [item for item in items if isinstance(item, dict)]
     return data
 
 
+def _read_raw(strict: bool = False) -> dict:
+    """
+    读取账号文件。
+
+    strict=False（读取路径）：文件损坏时返回空结构并登记问题，页面仍可打开；
+    strict=True（写入路径）：文件损坏时抛 AccountsFileError，宁可不写也不覆盖。
+    """
+    global _problem
+    path = paths.ACCOUNTS_FILE
+    if not os.path.exists(path):
+        _problem = ""
+        return {"accounts": []}
+    data = _load(path)
+    if data is not None:
+        _problem = ""
+        return data
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            json.load(f)
+        reason = "文件结构不对（缺少 accounts 列表）"
+    except OSError as exc:
+        reason = f"无法读取（{exc.strerror or exc}）"
+    except ValueError as exc:
+        reason = f"不是完整的 JSON（{exc}）"
+    _problem = (f"账号文件内容已损坏：{reason}。为避免覆盖其中的账号信息，"
+                "已暂停账号的新增、修改和删除。")
+    if strict:
+        raise AccountsFileError(_problem)
+    return {"accounts": []}
+
+
 def _write_raw(data: dict):
+    """原子写入；替换前把当前完好的文件留作备份（损坏恢复的唯一来源）。"""
     os.makedirs(os.path.dirname(paths.ACCOUNTS_FILE), exist_ok=True)
     tmp = paths.ACCOUNTS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    if _problem == "" and os.path.exists(paths.ACCOUNTS_FILE):
+        try:
+            shutil.copy2(paths.ACCOUNTS_FILE, backup_file())
+        except OSError:
+            pass  # 备份失败不影响本次写入
     os.replace(tmp, paths.ACCOUNTS_FILE)
+
+
+def storage_status() -> dict:
+    """账号文件健康状况（账号页与环境自检展示）。"""
+    with _lock:
+        _read_raw()
+        problem = _problem
+        backup_path = backup_file()
+        backup = _load(backup_path)
+        backup_at = None
+        if backup is not None and os.path.exists(backup_path):
+            backup_at = time.strftime("%Y-%m-%d %H:%M:%S",
+                                      time.localtime(os.path.getmtime(backup_path)))
+        return {
+            "ok": not problem,
+            "problem": problem,
+            "file": paths.ACCOUNTS_FILE,
+            "backup": backup_path,
+            "backup_available": backup is not None,
+            "backup_accounts": len(backup["accounts"]) if backup else 0,
+            "backup_at": backup_at,
+        }
+
+
+def recover_from_backup() -> dict:
+    """
+    用最近的完好备份覆盖损坏的账号文件。
+
+    损坏的文件不删除，另存为 accounts.json.corrupt-<时间>，方便事后人工找回
+    备份之后新增的账号。
+    """
+    with _lock:
+        backup = _load(backup_file())
+        if backup is None:
+            raise AccountsFileError(
+                "没有可用的账号备份，无法自动恢复。请手动修复账号文件"
+                "（保持 {\"accounts\": [...]} 结构）后刷新页面。")
+        # 损坏的文件不删除，另存为 accounts.json.corrupt-<时间>，方便事后人工找回
+        # 备份之后新增的账号；文件本身完好的话不必留副本
+        if os.path.exists(paths.ACCOUNTS_FILE) and _load(paths.ACCOUNTS_FILE) is None:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            kept = f"{paths.ACCOUNTS_FILE}.corrupt-{stamp}"
+            try:
+                os.replace(paths.ACCOUNTS_FILE, kept)
+            except OSError as exc:
+                raise AccountsFileError(f"无法另存损坏的账号文件，已中止恢复：{exc}")
+        global _problem
+        _problem = ""
+        _write_raw(backup)
+        return storage_status()
 
 
 def mask_username(username: str) -> str:
@@ -84,7 +190,7 @@ def _next_label(accounts: list) -> str:
 def list_accounts(public: bool = True) -> list:
     with _lock:
         accounts = _read_raw()["accounts"]
-    accounts.sort(key=lambda item: item.get("created_at", ""))
+    accounts.sort(key=lambda item: str(item.get("created_at") or ""))
     return [public_view(acc) for acc in accounts] if public else accounts
 
 
@@ -117,7 +223,7 @@ def create_account(username: str, password: str, label: str = "", enabled: bool 
     if not password:
         raise ValueError("密码不能为空")
     with _lock:
-        data = _read_raw()
+        data = _read_raw(strict=True)
         if any(str(acc.get("username", "")).strip() == username for acc in data["accounts"]):
             raise ValueError("该手机号已存在")
         now = _now()
@@ -143,7 +249,7 @@ def create_account(username: str, password: str, label: str = "", enabled: bool 
 
 def update_account(account_id: str, updates: dict) -> dict:
     with _lock:
-        data = _read_raw()
+        data = _read_raw(strict=True)
         for account in data["accounts"]:
             if account.get("id") != account_id:
                 continue
@@ -170,7 +276,7 @@ def update_account(account_id: str, updates: dict) -> dict:
 
 def delete_account(account_id: str) -> bool:
     with _lock:
-        data = _read_raw()
+        data = _read_raw(strict=True)
         before = len(data["accounts"])
         data["accounts"] = [acc for acc in data["accounts"] if acc.get("id") != account_id]
         if len(data["accounts"]) == before:
@@ -197,8 +303,11 @@ def mark_sync(account_id: str, ok: bool, error: str = ""):
 
 
 def _mark(account_id: str, fields: dict):
+    """后台服务（登录 / 同步）回写状态：文件损坏时放弃本次回写，不向上抛。"""
     with _lock:
         data = _read_raw()
+        if _problem:
+            return None
         for account in data["accounts"]:
             if account.get("id") == account_id:
                 account.update(fields)
@@ -213,8 +322,10 @@ def _now() -> str:
 
 
 def summary() -> dict:
-    """总览用：账号数、最近在线、登录失败"""
-    accounts = list_accounts(public=False)
+    """总览用：账号数、最近在线、登录失败；账号文件损坏时附带 file_problem"""
+    with _lock:
+        accounts = list_accounts(public=False)
+        problem = _problem
     online = sum(1 for acc in accounts if acc.get("login_state") == "ok")
     failed = sum(1 for acc in accounts if acc.get("login_state") == "failed")
     return {
@@ -222,6 +333,7 @@ def summary() -> dict:
         "enabled": sum(1 for acc in accounts if acc.get("enabled", True)),
         "online": online,
         "login_failed": failed,
+        "file_problem": problem,
     }
 
 

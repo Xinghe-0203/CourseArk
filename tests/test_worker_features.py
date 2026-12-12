@@ -265,8 +265,8 @@ def test_video_feature_collects_and_runs_batch(runner_module, sink):
         name = "视频1"
 
     class FakeDealVideo:
-        def __init__(self, user, course, log):
-            pass
+        def __init__(self, user, course, log, ui=None):
+            self.ui = ui
 
         def get_videos(self):
             return [FakeVideo(), FakeVideo()]
@@ -274,6 +274,8 @@ def test_video_feature_collects_and_runs_batch(runner_module, sink):
         def batch_run_videos(self, tasks, workers):
             captured["tasks"] = tasks
             captured["workers"] = workers
+            if self.ui:
+                self.ui.record_course_result(2, 0, 0)
             return {"success": 2, "failed": 0, "total": 2}
 
     with patch("functions.deal_video.DealVideo", FakeDealVideo):

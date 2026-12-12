@@ -353,10 +353,16 @@ def test_video_final_failure_is_a_specific_page_notice(monkeypatch):
 
 
 def test_instant_probe_diagnostics_are_absent_from_both_logs(monkeypatch,tmp_path):
+    import io
+    from core import runtime
     from functions.deal_video import DealVideo
-    from worker.runner import setup_logging,add_file_logger
+    from worker.runner import setup_logging
     from loguru import logger
-    sink=Mock();setup_logging(sink);add_file_logger(str(tmp_path),'quiet-probe')
+    stream = io.StringIO()
+    log_path = tmp_path / 'quiet-probe.log'
+    # 文件日志现在跟着事件通道写（EventSink(file_path)），不再依赖 loguru 文件 sink
+    sink = runtime.EventSink(task_id='quiet-probe', stream=stream, file_path=str(log_path))
+    setup_logging(sink)
     video=Mock();video.name='静默回退'
     def probe():
         logger.error('instant-probe-declined');logger.debug('instant-probe-response');return False
@@ -364,10 +370,10 @@ def test_instant_probe_diagnostics_are_absent_from_both_logs(monkeypatch,tmp_pat
     monkeypatch.setattr(DealVideo,'run_video',Mock(return_value=True))
     try:
         DealVideo(Mock(),Mock(),logger).batch_run_videos([{'video':video,'mode':'instant'}],1)
-        assert all('instant-probe' not in c.args[1] for c in sink.emit.call_args_list)
-        assert 'instant-probe' not in (tmp_path/'quiet-probe.log').read_text(encoding='utf-8')
+        assert 'instant-probe' not in stream.getvalue()
+        assert 'instant-probe' not in log_path.read_text(encoding='utf-8')
     finally:
-        logger.remove();logger.configure(patcher=None)
+        sink.close(); logger.remove(); logger.configure(patcher=None)
 
 
 def test_event_categories_identify_video_and_random_answers():
@@ -435,24 +441,27 @@ def test_video_pause_does_not_skip_remaining_playback(monkeypatch):
 
 def test_task_log_redacts_credentials_in_worker_and_historical_download(app_client, tmp_path):
     from app import main
-    from worker.runner import setup_logging, add_file_logger
+    from worker.runner import setup_logging
     from loguru import logger
     secret = "test-password-cipher"
     token = "test-playback-token"
     raw = f"POST https://example.invalid/report?dtoken={token}&playingTime=60 data: {{'password': '{secret}', 'username': 'test-user'}}"
-    sink = Mock()
-    # T11：默认 INFO 级别下 DEBUG 不出 sink；脱敏逻辑与级别无关，用 INFO 行验证
+    import io
+    from core import runtime
+    stream = io.StringIO()
+    log_path = tmp_path / 'redaction.log'
+    # T11：默认 INFO 级别下 DEBUG 不出 sink；脱敏逻辑与级别无关，用 DEBUG 行验证
+    sink = runtime.EventSink(task_id='redaction', stream=stream, file_path=str(log_path))
     setup_logging(sink, {"params": {"advanced": {"log_level": "DEBUG"}}})
-    add_file_logger(str(tmp_path), 'redaction')
     try:
         logger.debug(raw)
-        message = sink.emit.call_args.args[1]
+        message = stream.getvalue()
         assert secret not in message and token not in message
         assert 'playingTime=60' in message
-        file_text = (tmp_path / 'redaction.log').read_text(encoding='utf-8')
+        file_text = log_path.read_text(encoding='utf-8')
         assert secret not in file_text and token not in file_text
     finally:
-        logger.remove(); logger.configure(patcher=None)
+        sink.close(); logger.remove(); logger.configure(patcher=None)
     main.db.create_task({'id': 'old-sensitive-log', 'account_id': 'a', 'feature': 'course_all'})
     main.db.add_event('old-sensitive-log', 'a', 'log', raw, level='debug')
     response = app_client.get('/api/tasks/old-sensitive-log').json()

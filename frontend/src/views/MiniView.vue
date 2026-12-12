@@ -1,182 +1,121 @@
 <script setup lang="ts">
-// T14 迷你监控子窗（Electron 无框小窗 loadURL(#/mini)）的紧凑视图。
-// 网页端直接访问 #/mini 时也可用：同源取数，展示当前任务与进度摘要。
-import { computed, onMounted, onUnmounted, ref } from "vue";
-import { state, refresh } from "../store";
-import { activityOf, elapsedSeconds, formatDuration, unitPercent, unitText } from "../live";
-import { closeDesktopMini } from "../desktop";
-import ProgressBar from "../components/ProgressBar.vue";
+import { computed, onMounted, ref } from "vue";
+import { Activity, ListTodo, Pause, Play, Square } from "lucide-vue-next";
+import { api } from "../api";
+import { controlTask, useLiveRefresh } from "../store";
+import { activityOf, formatEta } from "../live";
+import ProgressBar from "../components/ui/ProgressBar.vue";
+import type { Task } from "../types";
 
-const now = ref(Date.now());
-let timer: ReturnType<typeof setInterval>;
-const running = computed(() =>
-  state.tasks.filter((task) => task.status === "running" || task.status === "paused"),
-);
-const current = computed(() => running.value[0]);
-const liveUnit = computed(() => current.value?.live?.unit || null);
-const percent = computed(() => unitPercent(liveUnit.value));
-const elapsed = computed(() =>
-  current.value
-    ? formatDuration(elapsedSeconds(current.value, now.value / 1000))
-    : "—",
-);
+const tasks = ref<Task[]>([]);
+const error = ref("");
+
+async function load() {
+  try {
+    const data = await api.tasks.list({
+      status: "pending,starting,logging_in,loading_courses,running,pausing,paused,stopping",
+      limit: 20,
+      include_live: 1,
+    });
+    tasks.value = data.items;
+    error.value = "";
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : String(exc);
+  }
+}
+
+useLiveRefresh(load, 4000);
+
+const running = computed(() => tasks.value.filter((task) => task.status === "running"));
+const paused = computed(() => tasks.value.filter((task) => task.status === "paused"));
+const pending = computed(() => tasks.value.filter((task) => task.status === "pending"));
+const live = computed(() => [...running.value, ...paused.value, ...pending.value]);
+
+function percentOf(value?: number | null): number {
+  return value === null || value === undefined ? 0 : value;
+}
+
+function eta(task: Task): string {
+  const value = task.live?.eta_seconds;
+  return value === null || value === undefined ? "" : formatEta(value);
+}
 
 onMounted(() => {
-  refresh();
-  timer = setInterval(() => {
-    now.value = Date.now();
-    refresh();
-  }, 2500);
+  // 迷你窗不做通知/弹窗，只做监控与暂停/停止
 });
-onUnmounted(() => clearInterval(timer));
 </script>
+
 <template>
-  <div class="mini-view">
-    <header class="mini-drag">
-      <span class="mini-dot" />
-      <span class="mini-title">课舟监控</span>
-      <button
-        class="mini-close"
-        aria-label="关闭迷你监控"
-        title="关闭迷你监控"
-        @click="closeDesktopMini()"
-      >
-        ×
-      </button>
+  <div class="mini">
+    <header class="mini-head">
+      <Activity :size="14" />
+      <b>课舟</b>
+      <span class="mini-count">
+        {{ running.length }} 执行 · {{ pending.length }} 排队
+        <template v-if="paused.length"> · {{ paused.length }} 暂停</template>
+      </span>
     </header>
-    <div class="mini-body">
-      <template v-if="current">
-        <p class="mini-course">{{ current.course_name }}</p>
-        <p class="mini-activity">{{ activityOf(current) || "准备中" }}</p>
-        <div v-if="percent !== null" class="mini-bar">
-          <ProgressBar small :value="percent" label="任务进度" />
+
+    <div v-if="error" class="mini-empty">{{ error }}</div>
+    <div v-else-if="!live.length" class="mini-empty">现在没有任务在执行</div>
+    <div v-else class="mini-body">
+      <div v-for="task in live" :key="task.id" class="mini-task">
+        <div class="mini-line">
+          <span class="mini-name">{{ task.course_name || task.course_id }}</span>
+          <span class="tiny muted">{{ task.account_label }}</span>
         </div>
-        <p class="mini-progress">
-          <span v-if="unitText(liveUnit)" class="num">{{ unitText(liveUnit) }}</span>
-          <span v-if="percent !== null" class="num">{{ percent }}%</span>
-          <span class="num">已用时 {{ elapsed }}</span>
-        </p>
-      </template>
-      <p v-else class="mini-idle">暂无运行中的任务</p>
+        <ProgressBar
+          :percent="percentOf(task.progress?.percent)"
+          :tone="task.status === 'paused' ? 'warning' : 'accent'"
+          thin
+        />
+        <div class="mini-line tiny muted">
+          <span class="ellipsis">
+            {{
+              task.status === "paused"
+                ? "已暂停"
+                : task.status === "pending"
+                  ? task.queue?.label || "排队中"
+                  : activityOf(task)
+            }}
+          </span>
+          <span v-if="eta(task)" class="right nowrap">{{ eta(task) }}</span>
+        </div>
+        <div class="mini-line" style="gap: 4px">
+          <button
+            v-if="task.status === 'running'"
+            class="icon-btn"
+            title="暂停"
+            aria-label="暂停"
+            @click="controlTask(task, 'pause', { quiet: true })"
+          >
+            <Pause :size="13" />
+          </button>
+          <button
+            v-if="task.status === 'paused'"
+            class="icon-btn"
+            title="继续"
+            aria-label="继续"
+            @click="controlTask(task, 'resume', { quiet: true })"
+          >
+            <Play :size="13" />
+          </button>
+          <button
+            v-if="!['stopping'].includes(task.status)"
+            class="icon-btn"
+            title="停止"
+            aria-label="停止"
+            @click="controlTask(task, 'stop', { quiet: true })"
+          >
+            <Square :size="13" />
+          </button>
+        </div>
+      </div>
     </div>
-    <p class="mini-meta">
-      {{ running.length ? `${running.length} 项进行中` : "课舟监控" }}
-    </p>
+
+    <footer class="mini-foot">
+      <ListTodo :size="11" />
+      <span>实时进度 · 点按钮可直接暂停/停止</span>
+    </footer>
   </div>
 </template>
-
-<style scoped>
-.mini-view {
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
-  background: var(--surface);
-  border: 1px solid var(--line2);
-  border-radius: var(--r3);
-  overflow: hidden;
-  font-family: var(--font-body);
-}
-
-.mini-drag {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface2);
-  -webkit-app-region: drag;
-  user-select: none;
-}
-
-.mini-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ok);
-  animation: pulse 2s ease-in-out infinite;
-}
-
-.mini-title {
-  flex: 1;
-  font-size: 10.5px;
-  letter-spacing: 0.04em;
-  color: var(--mute);
-}
-
-.mini-close {
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--r1);
-  background: transparent;
-  font-size: 13px;
-  line-height: 1;
-  color: var(--faint);
-  -webkit-app-region: no-drag;
-}
-
-.mini-close:hover:not(:disabled) {
-  background: var(--surface3);
-  color: var(--danger);
-  border-color: transparent;
-}
-
-.mini-body {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  flex: 1;
-  padding: 8px 10px;
-}
-
-.mini-course {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mini-activity {
-  margin: 0;
-  font-size: 10.5px;
-  line-height: 1.45;
-  color: var(--mute);
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-}
-
-.mini-bar {
-  margin-top: 1px;
-}
-
-.mini-progress {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0;
-  font-size: 10px;
-  color: var(--faint);
-}
-
-.mini-idle {
-  margin: 0;
-  padding: 10px 0;
-  font-size: 11px;
-  color: var(--faint);
-}
-
-.mini-meta {
-  margin: 0;
-  padding: 4px 10px;
-  border-top: 1px solid var(--line);
-  background: var(--surface2);
-  font-size: 9.5px;
-  color: var(--faint);
-}
-</style>

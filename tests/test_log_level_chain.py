@@ -17,7 +17,6 @@ def _run_setup_logging(task, monkeypatch):
     from worker import runner
 
     monkeypatch.setattr(runner.common, "setup_common_logging", _fake_setup)
-    monkeypatch.setattr(runner, "add_file_logger", lambda *a, **k: None)
     runner.setup_logging(None, task)
     return captured["level"]
 

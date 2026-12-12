@@ -27,6 +27,9 @@ Electron ── Python runtime ── FastAPI ── Vue 页面
 - `cli_copy/core/answer_quality.py`：题干/答案的字体加密残留检测（私用区、部首码位、mojibake、GB2312 之外的生僻字占比），供解析、作答与答题缓存共用。
 - `tools/check_work_page.py`：只读自检脚本，核对作业/考试页面解析与提交报文（不提交、不调用 AI）。
 - `app/catalog_service.py` + `worker/catalog_runner.py`：新建任务时按需读取课程作业/考试列表（子进程登录、只读 GET、SQLite 缓存 600 秒）。
+- `app/errors.py`：统一异常处理（`ApiError`、422 人话翻译、未捕获异常 → JSON 500 + 引用号）。
+- `app/diagnostics.py`：环境自检（运行环境/依赖/AI/账号文件/风控/调度/存储/日志/可选项），`GET /api/system/diagnostics`。
+- `app/llm_check.py`：AI 接口连通性测试（`POST /api/settings/llm/test`，失败分类且不回传密钥）。
 
 每项任务按账号、课程和模块隔离执行；数据库保存任务状态、事件、设置和答题缓存。Worker 通过本机数据目录与服务共享运行状态。桌面版的 FastAPI 仅监听 `127.0.0.1`。
 
@@ -193,6 +196,8 @@ liveinfo 无时长 → 未开播/已结束，记 skipped 而不是 failed
   判断：还有未完成 → 直接失败并说明；确实全完成 → 明确成功并说明「没有需要处理的任务」。
 - 续跑：`POST /api/tasks/{id}/resume` 对 `interrupted/stopped/failed` 用原 `params_json`
   重新排队（`retry_task` 语义），已完成部分由平台状态跳过；`paused/pausing` 仍是暂停恢复。
+  前端在拿到新任务后会删除被替换的旧任务（`DELETE /api/tasks/{id}` 或按 `task_ids` 清理），
+  避免失败原因与未完成项继续占着「需处理」列表；`retry_task` 本身仍保持幂等、不删原任务。
 
 
 ## 已完成记录与界面偏好（v2.2.3）
@@ -233,123 +238,52 @@ Worker 通过 `runtime.emit` 写事件，`app/database.py` 落库，`app/narrati
   `login_failed` 等），由 `presentation.describe` 归类（`login/llm/antispider/network/media/...`）
   并给出处置建议，前端在任务详情「诊断日志」与总览指标里消费，不再有独立的站内问题中心。
 
-## 界面分区与布局（界面重做 v3）
+## 界面信息架构与交互（v3.0.0 重构）
 
-前端按**单一职责**分区，导航分三组：
+前端按**单一职责**分页；同一信息只出现一次（详见 `DEV_DOC.md` 与 `docs/CHANGELOG.md` 的 v3.0.0 一节）：
 
-| 组 | 页面 | 职责 |
+| 页面 | 路由 | 职责 |
 |---|---|---|
-| 工作台 | 工作总览 | 只讲状态摘要与正在运行的任务；不提供课程/任务的增删改 |
-| 工作台 | 课程进度 | 只看平台任务点进度：按账号分组，逐门课列「已完成 / 总数」与待完成，跨账号比较 |
-| 工作台 | 学习任务 | 左侧账号竖列 + 右侧选中账号详情：选课、创建任务、暂停/继续/停止、看逐题明细 |
-| 档案 | 账号与课程 | 只管账号身份、登录缓存与课程同步；课程详情走弹窗，不重复列任务 |
-| 档案 | 已完成 | 汇总每次跑完的任务：课程、起止时间、耗时、逐题概要、结果说明 |
-| 档案 | 答题缓存 | 搜索、导入、导出、删除本机记住的答案 |
-| 系统 | 偏好设置 | 默认学习方式、并发、AI 服务、存储与备份 |
+| 总览 | `#/overview` | 需要处理（带下一步动作）、正在执行、今日统计、最近结束、需要注意的动态 |
+| 课程 | `#/courses` | 账号 × 课程的唯一入口：任务点进度、最近任务、创建任务、同步课程 |
+| 任务 | `#/tasks` | 所有任务的唯一列表（进行中 / 需处理 / 已结束 / 全部），批量控制与历史清理 |
+| 账号 | `#/accounts` | 增删改、验证登录、同步课程、登录缓存、账号文件损坏恢复 |
+| 答题缓存 | `#/bank` | 搜索、导入、导出、清理异常与清空 |
+| 设置 | `#/settings` | AI（含连接测试）、学习方式、调度、存储、界面与通知、备份、环境自检 |
+| 迷你监控 | `#/mini` | Electron 小窗：运行中任务与暂停/停止 |
 
-- **视觉基底**：`frontend/src/style.css` 只做四行 `@import`，实际样式在 `frontend/src/styles/`。
-  `tokens.css` 定义冷灰纸面（`--paper #edf0f3`）+ 仪器墨蓝（`--navy #123a5e`）+ 交通灯语义色
-  （`--ok/--warn/--danger/--info`）与字体角色（正文 Microsoft YaHei、数字 Bahnschrift、等宽 Consolas），
-  并把旧变量名（`--fg/--bg/--line/--accent` 等）映射到新 token，供模板内联 SVG 继续使用；
-  `base.css` 是按钮、表单、状态胶囊、进度条、标签页、筛选条、分页、面板、弹窗与空态的公共件；
-  `shell.css` 是侧栏 `--rail:208px` + 顶栏 `--topbar:54px` 的骨架与 1080 / 760 两档断点；
-  `windows.css` 是进度、逐题、告警三个浮层小窗。
-- **顶栏承载页面身份**：标题与一句说明放在 `.top-title`（h1 15px），不再有 40px 巨标题和
-  「工作空间 / 页名」面包屑；右侧依次是新建任务、账号/课程/运行中三项计数、浮层开关、刷新。
-- **统一口径**：`frontend/src/overview.ts` 的 `overviewCounts()` / `engineTotals()` 是唯一聚合来源，
-  顶栏 `.top-stats`（账号 / 课程 / 运行中）与总览共用它；`courses` 按 `sum(w.courses.length)` 计算。
-- **总览只讲一次**：续跑条 → 单块执行摘要（`.execution-dashboard`：本轮已确认 / 总数 + 进度条 +
-  三枚阶段 chip）→ 调度队列表格（课程与任务 / 状态 / 说明 / 进度 / 创建）→ 正在执行的账号卡 →
-  最近完成。原先四张等大指标卡、环形仪表与三条阶段比例条都在重复同一件事，已删除。
-- **列表用行式表格**：账号与课程、已完成、答题缓存、任务记录都是「34px 表头 + 行」，不再用大卡片；
-  行内多行信息用 `small` 与 `.num` 分层次，状态统一 `.status` 胶囊。
-- **信息密度与按钮语义（v2.5.3）**：总览新增「今日」统计条（`/api/overview.today` 的
-  任务点/答题/缓存/AI/提交/并发/命中率，全零时不渲染）与「最近异常」条（`recent_events`
-  里 warning/error **按文案归并** + 次数）；调度队列每行可暂停/继续/停止/查看详情，
-  与 `app/task_model.py` 的 `TRANSITIONS` 对齐，停止走 ConfirmDialog。账号列表显示
-  `login_state` 三态徽标 + `last_error` 原因 + `username_masked` 打码手机号 + `display_name`
-  昵称，课程弹窗顶部给任务点合计。学习任务页把「查找/全选」留在工具条、把「批量操作与
-  创建任务」移入选择条（未选时只显示一行引导）。答题缓存导出收成单一格式下拉。
-  偏好设置删掉与「学习方式」重复的「作答偏好」tab（同一 `ParameterForm` 渲染两份，
-  改一处另一处不更新）。
-- **列表与 live 快照一次取回**：`GET /api/tasks?include_live=1` 对非终态任务
-  （`app/main.py` 的 `LIVE_STATUSES`）随行补 `live`，前端 `store.ts` 与 `TaskList`
-  都走这条；**不要再**「拿完列表再对每个运行中任务各打一次 `/tasks/{id}`」——
-  详情接口每次要查 4 次事件表 + 一次 500 条 `answer_result`，8 个任务就是 8 次往返。
-- **破坏性操作必须确认**：停止任务在总览队列、任务记录、任务详情抽屉三处入口都走
-  同一套 `ConfirmDialog` 二次确认；终态任务的「继续执行」与后端 `resume`/`retry`
-  是同一件事，界面只保留一个入口。
-- **前后端路径一致性**：`node tools/audit_api_paths.mjs` 会把 `@router` 注册路径与
-  前端 `request()/fetch()` 字面量做形状比对（参数段折叠成 `:x`），改接口名后跑一次，
-  避免前端静默 404。
-- **反爬判定（v2.5.4）**：`RequestClient` 的 UA 在**进程内固定**（同一 Cookie 不再
-  在几十种浏览器之间跳变）；连续反爬计数 `_antispider_streak` 在 200 正常返回时清零，
-  第 2 次起冷却翻倍，达到 `ANTISPIDER_GIVE_UP_AFTER=3` 时 `needs_manual_verification=True`。
-  所有抓取入口（`deal_course._safe_doGet`、`deal_chapter`、`deal_video._doGet_with_retry`）
-  都必须检查该标志：**判定需要人工验证时立即放弃并上报 `antispider_required` 事件**，
-  不得继续在冷却里重试——实测固定 120s 冷却会让「冷却结束→第一枪 202→再冷却」
-  无限续期，单页可空转 8~12 分钟。
-- **反爬冷却必须跨进程共享（v2.5.5）**：CLI 是单进程、`RequestClient` 单例，
-  冷却天然全局唯一；WebUI 每个任务一个 Worker 子进程，若冷却只存进程内存，
-  A 在冷却时 B 照常请求，平台看到「永远有人在请求」→ 202 无限续期
-  （实测同一账号：CLI 0 次 202 / WebUI 145 次）。冷却时间与连续计数写在
-  `<数据目录>/antispider_state.json`（原子替换 + 0.5s 读取缓存），时间基准用
-  `time.time()` 而非 `monotonic()`。改这部分务必保持跨进程可比性。
-- **续跑必须幂等**：`TaskManager.retry_task` 在「同账号 + 同课程 + 同班级 + 同功能」
-  已有在途任务时返回它而不新建。`retry` 只新建、不改原任务状态，而总览横幅按
-  原任务的 interrupted 判断，不幂等就会被连点放大（实测 9 秒内建了 26 个同课程任务）。
-- **同账号串行调度**：`TaskManager._tick` 用 `_busy_accounts()` 跳过「该账号已有非暂停
-  任务」的 pending 行，不同账号之间仍并行。同一 Cookie 同时开多个任务会把请求速率
-  叠到 ~2.5 req/s，是实测触发 202 的主因之一。
-- **控件尺寸单一来源**：`tokens.css` 的 `--h-control`(28px) / `--h-control-sm`(24px) 由
-  `base.css` 的按钮、输入框、搜索框、筛选条、分页统一引用，不再各自写 25/26/27/28/30px。
-  `.muted` / `.hint` 必须保留（模板有 23 处引用，v2.4.0 曾误删导致说明文字按正文色显示）。
-- **手机端（≤760px）修正**：账号菜单由横向滚动改为两列网格（隐藏头像给账号名留宽度，
-  末行只保留一个下边框）；「已完成」列表改为逐行卡片，去掉「容器边框 + 行分隔线」的嵌套感；
-  浮窗（逐题/告警）左右贴边并限高 46vh，进度小窗显示时 `.page-content` 预留 88px 底部空间，
-  避免浮窗盖住保存按钮或最后一行。
-- **学习任务用竖向二级菜单**：`.account-workspaces` 是 `238px + minmax(0,1fr)` 的两列网格，
-  左列 `nav.account-menu` 每个账号一行（勾选框、头像、账号名、`N 门 · fn / all 任务点`、执行状态点），
-  `position: sticky` 跟随滚动；右列只渲染选中账号（`.workspace-account`），一次一个。
-  课程区从卡片网格改为四列表格 `.course-row-head`（课程 / 平台任务点 / 本轮任务 / 完成度），
-  行高由内容决定，不再有卡内滚动。1080px 以下左列转横向可滚动条；760px 以下改为
-  两列账号网格（避免横向滚动只露出半张卡片），课程表折成两行。
-- **进度口径只出现一次**：`frontend/src/course.ts` 提供 `courseKey` / `taskForCourse` / `courseRows`，
-  进度页与学习任务页共用同一份「账号 × 课程 × 本轮任务」映射；任务点进度在表格里只显示数字
-  （`fn / all` + `待完成 N`），不输出「已完成 x / y，待完成 z」整句——状态徽标已经写着「已完成」。
-- **课程进度页**（`#/progress`）：页头 `.progress-summary` 三段（总任务点 + 整体完成度条 + 三格事实条），
-  下面是 `.filterbar`（搜索 + 范围下拉 + 命中课程数）与按账号分组的 `.progress-account` 段，
-  每段四列课程行；数据全部来自 `state.workspaces`，不发额外请求。
-- **浮层让位**：`ProgressWindow` 默认 `minimized=true`，只留贴边标题栏；`.page-content` 不再预留
-  固定底部空间。侧栏底部 `.engine` 常驻心跳（服务状态、运行中/暂停数、端口）。
-- **留白与行高**：按钮基类 `button, .button` 带 `line-height: 1`（28px 定高单行文字居中），
-  会被按钮内部的多行文本继承，导致 `.account-pick`（`height:auto`）里 13px 标题与 11px 说明
-  共用 1em 行盒而字身相撞。`base.css` 因此补一条全局兜底
-  `button b, button strong, button small { line-height: 1.45 }`，各页多行文本块再显式写
-  标题 `line-height:1.45` / 说明 `line-height:1.5` 并加 `margin-top:2px`。
-  留白基线：行式表格表头 34px、行 padding 11~15px；账号竖列每项约 52px；卡片块内边距 12~14px；
-  浮窗宽 340px（进度小窗 300px、最小化 220px）。
-- **弹窗高度链**：`.modal` 是 `flex` 列 + `max-height:min(88vh,900px)`，`.modal-body` 必须有
-  `flex:1 1 auto; min-height:0` 才能拿到剩余高度，否则子级的 `position:sticky; bottom:0` 底栏
-  （如 `NewTask.vue` 的 `.wizard-foot`）会被 `overflow:hidden` 裁掉下半。
-- 验收锚点（`tools/vue_check.py` 断言）不可重命名：`.execution-account`（总览两卡等高，240–560px）、
-  `.execution-course`、`.media-live li`、`.execution-dashboard`、`.progress-window`、
-  `.account-menu-item`（左侧账号竖列）、`.workspace-account`（右侧单账号详情）、`.workspace-course`、
-  `.progress-account`、`.progress-course`、`.completed-row`。
+- **样式四层**：`frontend/src/styles/tokens.css`（浅色 + `[data-theme="dark"]` 两套令牌）→ `base.css` → `components.css` → `shell.css`；`style.css` 只做四行 `@import`。组件样式不写死颜色，只引用令牌。
+- **基础件**：`components/ui/`（StatusPill / ProgressBar / Callout / EmptyState / ModalShell / Pagination / ToastHost / ConfirmHost）；任务相关在 `components/task/`（TaskTable / TaskActions / TaskCreateDialog / TaskDetail / LogViewer / UnitList / AnswerPanel / RunningBar / ScheduleDialog / CleanHistoryDialog）。
+- **状态与数据**（`store.ts`）：
+  - `refresh()` 只拉「账号列表 + 总览聚合」（轻量），`state.revision` 自增；页面用 `useLiveRefresh(fn)` 在 revision 变化时重新对账自己的接口，避免全局一次拉 4 个大列表。SSE 事件合并 500ms 后刷新，另有 10 秒心跳。
+  - `act(key, fn, success)` 统一忙碌标记、成功/失败 toast 与刷新；失败不再写一个全局 `state.error`（那是旧版在多个弹窗里重复显示同一条错误的根源）。
+  - `state.detailTaskId` 打开右侧详情抽屉（按 id 重新拉详情）；`state.createPrefill` 打开唯一的新建任务对话框；`state.capturedExamUrl` 存桌面验证窗捕获的答题页地址（一次性消费）。
+  - `api.ts` 的 `ApiError` 带 `status / code / action / field / errors`；`describeError()` 把「做什么」拼进提示。`include_live` 是整数 `1`（后端参数是 int）。
+- **SSE**（`services/events.ts`）：游标存 sessionStorage（`last_event_id=` 增量续传）；重复 id 丢弃；页面隐藏时断开事件流，回前台重建并全量对账；**补发的历史事件（>2 分钟）不发通知/提示**，避免每次打开页面把昨晚的失败重新弹一遍。
+- **提示与确认**：toast 带级别（info/success/warning/error）与可选操作按钮（错误保留 8 秒）；`confirm()` 是 promise 形态，破坏性操作二次确认，清空类操作可用 `requireText` 要求输入「清空」。
+- **弹窗栈**（`services/modal.ts`）：`ModalShell` 注册到模块级栈，`Esc` 只关闭最上层（此前 `stack/locks` 在每个实例各一份，Esc 会一次关掉两层且提前释放 `inert`）；外壳 `App.vue` 统一监听 Esc，主内容加 `inert`。
+- **主题与通知**：`services/theme.ts`（light/dark/auto + localStorage）；`services/notify.ts`（任务结束发本机通知，页面在前台时不打扰；权限由设置页按钮申请）。
+- **运行条**：贴底、不遮挡内容，替代旧版三个页面内浮动小窗（进度 / 逐题 / 告警）与顶栏小窗开关；折叠状态存 localStorage；总览页自身有执行面板时不再显示。
+- **任务详情**：右侧抽屉，五个页签（概览 / 任务点 / 答题 / 日志 / 参数）；打开期间按 `eventRevision` 与 `revision` 合并刷新（500ms 防抖），日志页只在默认筛选时自动刷新，避免打断正在翻日志的人。
+- **失败原因展示**：列表用 `issues.summary`（一句话）与未完成项数；详情用 `issues.items`（逐项 `detail`）；任务点页签用 `units`（计划顺序、`status_label`、`detail`）。
+- **执行记录**：`GET /api/tasks/{id}` 的 `unit_timeline` 从 `work_started/work_result` 事件恢复每个任务点的执行过程（`name/kind/status/detail/ts`）；「此前已完成」单列为 `already_done`，不与本次成功混淆。前端按任务点取最新一条，并用 `units` 补齐旧任务/事件已清理的记录；运行中的任务额外显示「执行中」及其实时说明。
+- **目录读取阶段**：`work_plan` 之前任务点范围未知，概览用 `stats.activity`（`chapter_started` 的 `current/total`）显示「读取课程目录」进度；该阶段被停止时明确说明尚未处理任务点，避免 0/0 看起来像卡死。
+- **视频网络中断**：`core.exceptions.is_network_error` 统一识别 DNS/连接/TLS/超时；网络失败先等 5 秒重试一次，重试后仍连续 3 个失败才取消后续视频并抛 `NetworkException`，已完成的计数保留；Worker 顶层把网络异常翻译成可执行提示。
+- **列表与 live 快照一次取回**：`GET /api/tasks?include_live=1` 对非终态任务随行补 `live`；**不要**「拿完列表再对每个运行中任务各打一次 `/tasks/{id}`」——详情接口要查多次事件表 + 逐题明细，8 个任务就是 8 次往返。
+- **同一账号串行调度**：`TaskManager._tick` 用 `_busy_accounts()` 跳过「该账号已有非暂停任务」的 pending 行；不同账号之间仍并行。同一 Cookie 同时开多个任务会把请求速率叠到 ~2.5 req/s，是实测触发 202 的主因之一。v3.0.0 起排队任务改为**分页扫描**（每页 200），队首属于忙碌账号时不会再饿死其它账号。
+- **续跑必须幂等**：`TaskManager.retry_task` 在「同账号 + 同课程 + 同班级 + 同功能」已有在途任务时返回它而不新建（按条件精确查询，不受「最近 100 条」窗口限制；`stopping` 不算在途）。`retry` 只新建、不改原任务状态，而总览横幅按原任务判断，不幂等就会被连点放大（实测 9 秒内建了 26 个同课程任务）。
+- **反爬判定（v2.5.4）**：`RequestClient` 的 UA 在**进程内固定**（同一 Cookie 不再在几十种浏览器之间跳变）；连续反爬计数在 200 正常返回时清零，第 2 次起冷却翻倍，达到 `ANTISPIDER_GIVE_UP_AFTER=3` 时 `needs_manual_verification=True`。所有抓取入口都必须检查该标志：判定需要人工验证时立即放弃并上报 `antispider_required` 事件，不得继续在冷却里重试。
+- **反爬冷却跨进程共享（v2.5.5）**：冷却时间与连续计数写在 `<数据目录>/antispider_state.json`（原子替换 + 0.5s 读取缓存），时间基准用 `time.time()` 而非 `monotonic()`。改这部分务必保持跨进程可比性。
+- **前后端路径一致性**：`node tools/audit_api_paths.mjs` 会把 `@router` 注册路径与前端 `request()/fetch()` 字面量做形状比对（参数段折叠成 `:x`），改接口名后跑一次，避免前端静默 404。
+- **验收锚点（`tools/vue_check.py`）**：`.attention-card`（需要处理分级）、`.active-row`（正在执行）、`.rail-item`（账号/设置分组栏）、`.task-chip`（课程最近任务）、`.bulkbar`（批量操作条）、`.drawer`（任务详情）、`.diag-row`（环境自检）、`.feature-card`（新建任务的功能卡）、`.mini-task`（迷你监控）。改布局先跑 `python tools/vue_check.py`。
 
-## 浮层与弹窗的层叠规则（v2.5）
+## 弹窗、抽屉与运行条（v3.0.0）
 
-三类浮层各自只负责自己的一层，定位与叠放交给容器：
-
-- **右上角浮窗列**：`App.vue` 用一个 `.float-stack`（`position: fixed`，纵向 flex）承载
-  逐题小窗与告警小窗。此前两个小窗各自 fixed 到同一坐标，同时打开时完全重叠。
-- **进度小窗**：开合、最小化统一由 `windows/manager.ts` 的 `ensureWindow/openWindow/closeWindow/
-  toggleMinimized` 管理。顶栏开关、小窗标题栏与关闭按钮操作同一份状态——此前顶栏切换的是
-  `windows.map.progress`，而组件用自己的局部 `closed/minimized`，按钮亮了小窗却不动。
-- **弹窗栈**：`ModalShell` 维护一个模块级栈，只有最顶层响应 Escape 与 Tab 焦点陷阱
-  （否则任务抽屉上再开确认框时，一次 Esc 会把两层都关掉）；`inert` 作用于整个 `.shell`，
-  浮窗在弹窗后面也不可聚焦；焦点落在第一个可操作控件上。
-- 层级统一用 `tokens.css` 的 `--z-sticky / --z-overlay / --z-float / --z-toast`，不再写字面量。
+- **弹窗**：`components/ui/ModalShell.vue` 统一两种形态（居中 `modal` / 右侧 `drawer`），打开时注册到 `services/modal.ts` 的栈并聚焦第一个可操作元素；`Tab` 在最上层内循环，`Esc` 由 `App.vue` 调 `handleEscape()` 关闭最上层。外壳主内容在存在弹窗时加 `inert`，键盘与指针都到不了背景。
+- **提示条**：`components/ui/ToastHost.vue` 固定在右上角，最多同时 4 条；相同文案同级别只保留最新一条；错误带操作按钮（如「查看详情」）。
+- **确认框**：`components/ui/ConfirmHost.vue` 通过 `confirm()` 以 promise 返回；需要输入文字的破坏性操作在确认框内校验。
+- **运行条**：`components/task/RunningBar.vue` 贴底显示运行/暂停/排队数量与最多 3 条任务卡（当前动作、进度、预计剩余），提供「全部暂停 / 全部停止 / 任务页」与折叠开关；不再有页面内浮动小窗。
+- **层级**：`--z-runningbar`（30）/ `--z-sidebar`、`--z-topbar`（40）/ `--z-modal`（80）/ `--z-toast`（90），不写字面量。
 
 ## 「已完成」筛选（v2.5）
 
@@ -377,7 +311,7 @@ CLI 配置单源（`cli_copy/core/config.py`）：纯内存 schema，`_normalize
 `app/task_model.py` 的 `TRANSITIONS` 表驱动（`_EVENT_HANDLERS` 查表 16 类事件），
 `_guard_status` 观察模式下非法迁移仅告警（`TASK_STATE_GUARD_STRICT=1` 切严格）。
 
-## 日志系统（v2.4.0）
+## 日志系统（v2.4.0；v3.0.0 文件日志修复）
 
 单通道结构化：CLI 侧 18 个文件的 `loguru` 直接调用全部收敛到 `core.runtime` 的
 `_ModuleLogger`，以 `emit("log", …, stage="log")` 落为任务事件；前端任务详情「诊断日志」
@@ -385,6 +319,15 @@ CLI 配置单源（`cli_copy/core/config.py`）：纯内存 schema，`_normalize
 `LOG_CATEGORIES`（关键词→分类）→ `EVENT_CATEGORIES`（事件映射兜底），
 `HIDDEN_EVENTS`（`log` / `task_progress` / `media_progress`）不进活动流；`worker_exit` /
 `worker_crash` 自 v2.4.0 T10 起可见。
+
+- **文件日志跟着事件通道走**：`runtime.EventSink(file_path=…)` 在写 stdout 的同一把锁里
+  追加 `data/logs/<task_id>.log`（带凭据/签名脱敏、10 MB 滚动为 `.log.1`、进程退出 `close()`）。
+  以前另外挂的 loguru 文件 sink 收不到任何记录（CLI 侧日志不再经过 loguru），任务日志长期 0 字节。
+  新任务启动时 `prune_task_logs()` 清理超过 `storage.log_retention_days` 的旧文件。
+- **探测日志抑制**：`runtime.contextualize(instant_probe=True)` 是线程本地上下文，
+  `_ModuleLogger` 在该上下文里不产出日志，worker 的 loguru 桥接 filter 也按同一上下文过滤。
+  它同时修掉一个真实缺陷：`deal_video` 的「快速完成」探测以前因为 `_ModuleLogger` 没有
+  `contextualize` 方法而抛出 AttributeError，被当成探测失败 → instant/hybrid 一律回退真实播放。
 
 存储侧配套：`add_event` 缓冲（8 条或 2 秒）+ `executemany` 批量落库；超长 payload 截断；
 SSE 游标预分配 `_next_event_id()`（表 MAX 与缓冲尾取大 +1），断线用 `Last-Event-ID`

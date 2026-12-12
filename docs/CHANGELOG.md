@@ -10,6 +10,149 @@
 
 ---
 
+## v3.0.0 · 界面重构 + 任务管理补齐 + 失败原因与错误处理重构
+
+> 目标（用户原话）：刷新项目、完整理解后重构；重新完整设计界面（课程/连带选项/各种设置悬浮窗太乱、重复太多）；
+> 完善信息展示、错误提示与异常处理；参考同类项目补必需功能。
+>
+> 本版是**不兼容的界面重构**：路由、页面与前端组件全部重写，后端接口以**增量**方式演进（旧接口语义保留）。
+
+### 一、界面重构（前端整体重写，不引入 UI 组件库）
+
+- **信息架构收敛为 6 页 + 1 子窗**：
+  | 页面 | 路由 | 职责 |
+  | --- | --- | --- |
+  | 总览 | `#/overview` | 需要处理（带下一步动作）、正在执行、今日统计、最近结束、需要注意的动态 |
+  | 课程 | `#/courses` | 账号 × 课程的唯一入口：任务点进度、最近任务、创建任务、同步课程 |
+  | 任务 | `#/tasks` | 所有任务的唯一列表：进行中 / 需处理 / 已结束 / 全部；批量控制与历史清理 |
+  | 账号 | `#/accounts` | 增删改、验证登录、同步课程、登录缓存、账号文件损坏恢复 |
+  | 答题缓存 | `#/bank` | 搜索、导入（源 CLI / .db / JSON-CSV）、导出、清理异常与清空 |
+  | 设置 | `#/settings` | AI 服务（含连接测试）、学习方式、调度、存储、界面与通知、备份迁移、环境自检 |
+  | 迷你监控 | `#/mini` | Electron 小窗：运行中任务与暂停/停止按钮 |
+
+- **删除重复与浮层**：去掉总览/课程进度/学习任务/已完成四套课程表与任务表的互相重复；去掉页面内三个浮动小窗（进度 / 逐题 / 告警）与顶栏小窗开关、`windows/manager.ts`、`ProgressWindow`、`AnswerFeedWindow`、`AlertWindow`；实时进度改为贴底**运行条**（可折叠、可直接暂停/停止/跳到任务页）；任务详情统一为右侧抽屉（概览 / 任务点 / 答题 / 日志 / 参数）。
+- **取消「账号勾选 → 课程勾选 → 两种建任务按钮」的连锁选择**：唯一入口是一个「新建任务」对话框（顶栏 / 课程行 / 任务页共用），支持多账号多课程、独立作业/考试的条目勾选、粘贴考试答题页、定时开始、批次备注、参数预设。
+- **设计系统**：`styles/tokens.css`（浅色 + 深色两套令牌）→ `base.css` → `components.css` → `shell.css`；状态胶囊、进度条、提示条（callout）、空状态、页签、弹窗/抽屉、菜单、toast、分页全部组件化。
+- **交互与可访问性**：
+  - 弹窗/抽屉按**栈**管理：`Esc` 只关最上层；外壳在主内容上施加 `inert`；Tab 在弹窗内循环，打开时聚焦第一个可操作元素。
+  - **toast 带严重级别**（info/success/warning/error）与可选操作按钮；错误提示不会自动消失前先给足 8 秒。
+  - **确认框为 promise 形态**，破坏性操作二次确认；清空答题缓存需要输入「清空」才能继续。
+  - 主题：浅色 / 深色 / 跟随系统，localStorage 持久化；桌面端与网页端一致。
+  - 任务完成/失败：页面在后台时发**本机系统通知**（Notification API，默认开启，可在设置关闭）；页面在前台只对失败/停止给出提示。
+  - 视图自动刷新：SSE 合并 500ms + 10 秒心跳；页面隐藏时断开事件流，回前台增量续传（游标存在 sessionStorage）。
+
+### 二、任务管理补齐
+
+- **失败原因具体到任务点**：Worker 的 `work_result` 现在统一携带 `detail`（`cli_copy/core/runtime.py` 在 `emit` 处兜底补齐），Web 进程把「哪些任务点没完成、为什么」汇成一句话：`storage.work.units` 的 `detail` → `work_progress.failure_summary`。
+  - 任务列表新增 `issues: {count, summary}`；任务详情新增 `units`（计划顺序、状态、说明）与 `issues.items`；`error` 里笼统的「部分内容未完成，请在任务详情查看具体问题」会被替换成具体原因（旧任务在读取时同样替换）。
+  - 单元没有说明时按状态给出默认解释（未处理/受阻/跳过…），不会出现「只知道没完成、不知道为什么」。
+- **定时开始**：`tasks.not_before`（新列，旧库自动升级）；创建任务可带 `not_before`，`POST /api/tasks/{id}/schedule` 可改可取消；调度器只取已到时间的 pending；任务视图带 `not_before`、排队信息 `queue: {position, reason, label}`（reason：`scheduled` / `account_busy` / `slots_full` / `starting`）。
+- **批量控制**：`POST /api/tasks/control`（按 `task_ids` 或与列表一致的筛选条件；operation=pause/resume/stop/retry）；逐条返回接受/拒绝与原因。「继续」对已结束任务等于用原参数重新执行。
+- **删除与清理**：`DELETE /api/tasks/{id}`（只允许终态）；`POST /api/tasks/cleanup`（按状态、账号、关键词、结束时间、`keep_latest` 清理，`preview=true` 先统计；进行中的任务永远不删）；空批次一并清理。
+- **保留期自动清理**：新设置 `storage.task_retention_days`（默认 0＝不清理）；调度器每小时与事件清理一起执行，分批删除终态任务（连同事件）。
+- **批次备注**：创建任务可写 `note`（≤200 字），任务列表与详情显示 `run_note`。
+- **任务点视图**：`/api/tasks/{id}` 的 `units` 按计划顺序给出 `{id,name,kind,kind_label,status,status_label,detail,current,total}`。
+- **Worker 退出码翻译**（`task_manager.worker_exit_hint`）：`exit=1` → 查看日志；`exit=2` → 任务文件缺失；`0xC000013A` → 休眠/被结束；`0xC0000005` → 内存访问错误；未知负数 → 被系统终止，并指向环境自检。
+- **控制被拒绝时的说明**：不再出现「当前状态(pausing)不允许该操作」，改为「任务正在暂停，等暂停完成后再继续」这类可执行的话。
+
+### 三、后端加固与错误处理
+
+- **新增 `app/errors.py`（统一异常处理）**：
+  - `ApiError(status, detail, code=..., action=..., **extra)`；
+  - 422 翻译成人话（「数量上限 limit 不能大于 500」「缺少必填项 学习通账号 username」），原始错误放 `errors`；
+  - 路由不存在的 404 明确方法+路径；405 同理；所有 `HTTPException` 带 `code`；
+  - 未捕获异常 → JSON 500（`code=internal_error` + 12 位引用号），完整堆栈只写日志（`courseark.errors`）。
+- **设置模块重写**（`app/settings.py`）：
+  - 规则表驱动（数值范围 / 布尔（兼容 `"false"`、`"0"`）/ 枚举 / 字符串），读取与导入宽松，界面提交严格；
+  - 类型/地址/路径错误 → `400 invalid_setting` + `field`（界面定位到输入框）；取值被钳制/恢复默认 → 响应顶层 `adjustments: [{path, submitted, applied, reason}]`（只回执本次提交过的字段）；
+  - 只读派生键（`features` / `source_config` / `secrets` / `adjustments` / `storage.{backend,database,table,backup,host_mode}`）不再写回存储；
+  - 新增 `ui.desktop_notifications`（默认 true）、`storage.task_retention_days`（默认 0）；`storage.download_dir` 保留兼容但以 `defaults.download.path` 为准；下载目录不得为数据目录本身。
+- **账号文件防损**（`app/accounts.py`）：
+  - 损坏时**不再**把文件当「没有账号」并写回（旧行为会清空全部账号）；读取返回空并登记问题，写入一律 `AccountsFileError` → 503「已暂停修改」；
+  - 每次成功写入前把当前完好文件留作 `accounts.json.bak`；`POST /api/accounts/recover` 用备份恢复（损坏文件另存 `.corrupt-时间`）；`GET /api/accounts` 在损坏时返回 `storage` 状态；环境自检与总览「需要处理」同时提示。
+- **调度公平与恢复**：
+  - `_tick` 改为分页扫描全部排队任务（每页 200）：队首 N 条都属于忙碌账号时，不再饿死其它账号；
+  - 重启恢复只把真正开始过的任务标记为 interrupted；**排队中的任务保持排队**（旧行为会把它们一起作废）；
+  - 续跑幂等改为按 `(账号,课程,班级,功能)` 精确查询在途任务（不再只看最近 100 条；`stopping` 不算在途）。
+- **事件 id 不复用**：删除任务会删掉它的事件行，可能带走全表最大 id；新增 `settings_meta.event_id_floor` 水位（落库时持久化），新事件 id 只增不减，避免 SSE 游标把新事件当重复丢掉。
+- **任务文件清理**：Worker 退出即删除含账号密码明文的任务文件；启动时清掉上一次运行遗留的任务/控制文件（旧 Worker 先处理完再清）。
+- **题库**：
+  - `question_bank.enabled` 开关真正生效（`worker/common.py` 不再写死 `True`，任务文件带 `question_bank_enabled`）；
+  - 总览改用轻量计数（不再每次全表扫描乱码判定）；`stats(light=True)` 可跳过扫描；
+  - `preview_records` 分块查询（>500 条不再有「too many SQL variables」风险）。
+- **路由异常补齐**：`sync`/`session` 子进程启动失败 → 503（`sync_unavailable` / `session_unavailable`）；题库导入的 JSON/模型错误 → 400/422；账号级批量控制纳入 `exam`（课程页管理的三类任务一致）。
+- **总览的「需要处理」**：`/api/overview` 新增 `attention: [{key,level,title,detail,action,route,ids?}]`，汇总账号文件、登录失败、AI 未配置、平台要求人机验证（不绕过）、失败/中断未重跑（排除已点「不再提醒」与已有在途任务）、暂停与定时任务。
+- **AI 连接测试**：`POST /api/settings/llm/test` 用当前（可先不保存的）地址/密钥/模型发最小请求，失败分类：`missing_key` / `invalid_url` / `unreachable` / `timeout` / `auth_failed`(401/403) / `not_found`(404) / `rate_limited`(429) / `server_error`(5xx) / `bad_format` / `empty_reply`；响应不回传密钥。
+- **环境自检**：`app/diagnostics.py` + `GET /api/system/diagnostics`：运行环境、数据目录可写、磁盘余量、后台程序文件、依赖库与字体映射、AI 配置、账号文件健康与登录失败、平台风控状态（冷却/需人工验证）、调度、疑似僵尸任务、存储与保留期、答题缓存、下载目录、日志体积、Playwright/源配置；单项异常不影响其余，问题项必须带 `action`。
+- **健康检查**：`/api/health` 增加 `version` 与 `uptime_seconds`。
+
+### 四、接口增量一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/tasks/control` | 批量暂停/继续/停止/重新执行（id 列表或筛选条件） |
+| POST | `/api/tasks/cleanup` | 清理历史（preview 先统计；只碰终态） |
+| DELETE | `/api/tasks/{id}` | 删除终态任务（事件与残留文件一并清理） |
+| POST | `/api/tasks/{id}/schedule` | 设置/取消定时开始 |
+| POST | `/api/settings/llm/test` | AI 连接测试 |
+| GET | `/api/system/diagnostics` | 环境自检 |
+| POST | `/api/accounts/recover` | 账号文件从备份恢复 |
+| GET | `/api/health` | +`version`、`uptime_seconds` |
+| GET | `/api/overview` | +`attention`；queue 项带 `live`/`queue`/`run_note`/`issues` |
+| GET | `/api/tasks` / `/api/tasks/{id}` | +`issues` / `queue` / `not_before` / `run_note` / `units` |
+| POST | `/api/runs` | +`note`、`not_before` |
+
+兼容性：`PATCH /api/settings` 响应顶层仍是设置字典（只在顶层追加 `adjustments`）；`/api/overview` 原有 7 个键不变；`/api/accounts/{id}/tasks/{pause|resume|stop}` 保留（`changed` 含义为「未接受指令的任务数」）。
+
+### 五、修复清单（除上述重构外的具体缺陷）
+
+1. **调度饿死**：队首全是忙碌账号的任务时，其它账号任务永远轮不到（实测场景：同账号 8 个排队任务挡住全局槽）。
+2. **重启误伤排队任务**：`pending`（从未启动）也被标记 interrupted；排了一晚上的队重启一次全作废。
+3. **续跑幂等窗口太小**：在途任务 >100 条时重复建任务。
+4. **删除历史后事件 id 复用**：SSE 客户端把新事件当重复丢弃，界面停止自动刷新。
+5. **账号文件损坏会清空账号**：解析失败返回空列表，下一次写回覆盖原文件。
+6. **`question_bank.enabled` 死开关**：关掉后任务仍用缓存。
+7. **总览每次刷新全表扫描题库**：题库大时整页变慢。
+8. **题库预览 >500 条报 `too many SQL variables`**。
+9. **`bool("false") == True`**：设置里字符串开关被反向解释。
+10. **Worker 异常退出只有 `exit=N`**：增加可执行的原因与建议；任务文件含明文密码且从不删除。
+11. **测试会真实登录学习通**：`tests/conftest.py` 在用例存在排队任务且停留超过一拍时会拉起 Worker 去登录假账号。现在 `sandbox` 夹具拦截四类 Worker 子进程（`runner/sync_runner/session_runner/catalog_runner`），其它子进程照常放行；需要验证启动参数的用例自行 patch `subprocess.Popen`。
+12. **验收工具会真实联网**：`tools/ui_check.prepare()` 此前只停用调度器，启动后的后台自动同步会拿种子账号真实登录（截图里账号很快变「登录失败」）。现在同时关闭自动同步并替换 `sync_account`/`SessionService.fetch`/`fetch_catalog`/`open_browser` 为明确拒绝。
+13. **`open(..., "r", "utf-8")`**：把编码当 `buffering` 传入（新增代码自测发现）。
+14. **前端 `include_live=true`**：后端参数是整数，422 直接暴露在任务页（已改为 1；顺带验证了新的 422 人话提示）。
+15. **历史 SSE 补发会重复弹通知**：打开页面时把过去的失败重新提示；现在只对 2 分钟内发生的结果提醒。
+16. **页内打开的弹窗被外壳的 `inert` 冻住**（用户反馈「这个页面点击无任何反应」）：外壳在弹窗打开时给整页加 `inert`，而「添加账号 / 导入题库 / 清理历史 / 定时开始」四个对话框是在页面组件里渲染的，于是弹窗自己也被冻结——看得见、点不动。`ModalShell` 改为 Teleport 到 `body`，`inert` 只作用于页面背景；验收脚本补了「空表单点添加必须报字段原因」「页签/确认框/清理历史/定时弹窗必须可交互」的断言。
+17. **添加账号的「添加」按钮空表单时被静默禁用**：点击没有任何反馈。改为按钮始终可点（保存中除外），点击时校验并在字段下方写明原因、聚焦第一个无效字段。
+18. **「快速完成」视频实际从未生效**（重要）：`deal_video` 用 `logger.contextualize(instant_probe=True)` 包住快速完成探测，但 v2.4.0 把日志切到 `_ModuleLogger` 后没有这个方法 → AttributeError 被内层 `except` 当成探测失败 → **instant/hybrid 一律回退真实播放**（一个 10 分钟的视频就真播 10 分钟）。补上线程本地的 `runtime.contextualize()`，并让 loguru 桥接按同一上下文过滤探测日志；instant 探测现在真的执行（hybrid 先试快速完成，失败才按真实时长）。
+19. **任务点计数只在整门课结束时一次性上报**：总览「今日任务点」与任务详情「任务点完成」在长课程运行期间一直显示 0（用户反馈「完成任务点貌似不会计数」，实机 72 个任务点、跑 18 分钟后仍是 0）。改为每个任务点完成即计数：`CourseExecution.result` / `DealVideo.batch_run_videos` 逐项调用 `ui.count_success/failed/skipped`，`TaskStatsUI` 加锁并保持快照顺序；删除收尾的 `record_course_result` 补报，避免双计。
+20. **所有任务点一上来就被标成「进行中」**：`CourseExecution` 在发现阶段给每个 job 都发 `work_started`（视频/测验其实只是入队），实机 72 个任务点瞬间 71 个「进行中」。改为视频在真正开始播放时上报（`DealVideo._process_video`）、测验在作答前上报；排队中的任务点在列表里显示「未开始/未处理」。
+21. **任务日志文件长期 0 字节**：`add_file_logger` 挂的是 loguru 文件 sink，但 CLI 日志全部走 `runtime.logger → EventSink`，loguru 收不到任何记录。文件日志改为 `EventSink(file_path=…)` 直接写（脱敏、10 MB 滚动、退出关闭），worker 启动时清理超过保留期的旧日志；新增端到端测试验证 `data/logs/<task>.log` 有内容。
+22. **长视频期间「当前动态」看起来不更新**：live 快照只取业务事件，「当前动作」会十分钟停在上一段业务结果；任务详情「最近动态」也不含播放进度，且日志事件会把任务阶段覆盖成 `log`。改为「业务事件 / 播放进度」取更新时间较新的一条，任务详情把「现在 · 正在播放 …（已用时/预计剩余）」并入动态面板，并忽略日志类事件的 stage 覆盖。
+23. **点了「重新执行」详情抽屉还停在旧任务上**（用户反馈）：`retry` 只是新建一个排队任务，抽屉仍显示原任务的「任务未完成的部分」与「重新执行」按钮，看起来像没生效。现在重新执行/对已结束任务继续成功后，抽屉自动切换到新任务（排队中），提示条说明「已打开新任务的详情；原任务保留在历史记录里」；任务详情在 `detailTaskId` 变化时立即重新加载。验收脚本补了对应断言（22/22）。
+24. **AI 连接测试把推理型模型的正常响应误报为「没有返回内容」**（用户反馈）：探测只发 `max_tokens:16`，`deepseek-flash` 这类推理模型会先把额度花在思考上，返回 `finish_reason=length` 且 `content=""`（接口本身完全可用）。现在探测器额度提到 64；正文为空且被截断时自动用 256 额度重试一次；识别 `reasoning_content`/`reasoning` 与分段 `content` 列表；只有推理过程或额度耗尽时按「连接成功，但模型没有返回正文」给出黄色提示与处置建议；真正空响应仍报 `empty_reply`。用用户保存的配置实测已恢复为「连接成功，模型已正常回复」（reply=1）。
+25. **任务详情信息太少：看不出执行过哪些任务点、成功还是失败**（用户反馈）：概览只有总数字与「播放完成 / 开始播放」这类没有名称的动态；任务点页签默认只筛「未完成」，已成功的任务点根本看不到。现在 `GET /api/tasks/{id}` 增加 `unit_timeline`（从 `work_started/work_result` 事件恢复名称、类型、状态、原因、时间），概览新增「执行记录」逐条列出最新结果并汇总「本次成功 / 失败 / 受阻 / 跳过 / 此前已完成 / 执行中」；动态里的播放/完成事件补上任务点名；「此前已完成」与本次成功分开（`already_done`），已完成的单元不再误用「任务结束时还没有处理到」的默认说明；任务点页签默认列出全部并支持「已执行 / 未完成」筛选。事件缺失或旧任务按 `units` 状态补记录，运行中任务显示「执行中 · 正在处理这个任务点…」。
+
+26. **一次 DNS/网络中断会把队列里的视频逐个记成失败**（日志定位）：`Video.get_status` 吞掉原始异常，`run_video` 只给出「视频状态读取失败，请检查网络或平台验证」，串行批次仍对后面每个视频各等 30 秒并各记一次失败（实测 12-12 16:55 一次 DNS 中断连续失败 5 个，任务最后只报「部分内容未完成」）。现在保留 `status_error` 并识别 DNS/连接/TLS 断连类错误；网络失败先自动等 5 秒重试一次（实机单次 DNS 抖动后下一条立即成功），重试后仍连续 3 个视频失败才取消后续刷取、保留已完成计数，任务以「网络连接失败：…」结束；Worker 顶层异常与登录请求也做同样的人话翻译，不再把 urllib3 堆栈当任务原因。
+27. **长课程读取目录阶段界面像卡住**：目录扫描按章节逐页请求（每章约 4 次），121 章的课程要 6 分钟以上，期间任务点进度是 0/0；读取阶段被停止后详情只说「任务已按指令停止」，看不出已经扫到 96/121 章。现在未确认任务点范围时，概览直接显示「读取课程目录 · 96/121 章节 · 79%」并说明该阶段不会开始任务点；读取阶段被停止时给出明确提示与「重新执行」入口；运行中尚未轮到的任务点显示「还没有轮到处理」，不再写「任务结束时还没有处理到」。
+
+28. **重新执行后旧任务的错误记录还留在列表里**（用户反馈）：失败/停止的任务点「重新执行」只是新建一条 pending 任务，旧任务仍占着「需处理」列表与历史，失败原因、未完成任务点和日志一直留着。现在单任务「重新执行 / 已结束任务继续」在新任务创建成功后自动删除旧任务（含事件、未完成项、日志、逐题记录）；批量重新执行同样清理被替换的旧任务。删除失败时只提示、不挡住新任务；详情仍自动切到新任务。
+
+### 六、测试与验收（本机实测）
+
+- 后端：`pytest tests cli_copy/tests -q` → **683 passed, 2 skipped**（基线 598；新增 `tests/test_v3_backend.py`、`tests/test_v3_tasks.py` 及网络/计数相关用例）。
+- 前端：`vitest run` → **43 passed**；`vue-tsc --noEmit` 通过；`vite build` 通过（产物入库 `webui_static/vue/`）。
+- 界面验收：`python tools/vue_check.py` → **24/24 通过**（含明/暗主题截图与「执行记录 / 任务点页签」断言，输出 `docs/vue-validation/`）。
+- 进程链路：`python tools/smoke_test.py --mock` → **53/53 通过**。
+- 接口一致性：`node tools/audit_api_paths.mjs` → 前端请求全部命中后端路由。
+
+### 七、版本与迁移
+
+- 版本号统一为 **3.0.0**（`app/__init__.py`、`frontend/package.json`、`desktop/package.json` 及 lock）。
+- 数据升级是自动的：`tasks` 表加 `not_before`、`settings_meta` 记录事件 id 水位；旧任务照常显示（失败原因在读取时补全）。
+- 旧前端路由 `#/progress`、`#/completed` 分别重定向到 `#/courses`、`#/tasks?tab=done`；Electron 小窗路由 `#/mini` 不变。
+
+---
+
 ## v2.5.5 · 反爬冷却跨进程共享 + 续跑幂等（对照 CLI 定位根因）
 
 > 起因：用户指出「同一个账号用 D:\CODE\AutoChaoxingCLI\AutoChaoxingCLI 可以完整刷

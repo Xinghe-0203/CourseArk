@@ -13,9 +13,10 @@ TaskManager：批次与子任务调度
 """
 
 import json
+import logging
 import os
+import re
 import subprocess
-import sys
 import threading
 import time
 
@@ -23,7 +24,10 @@ from . import control, events, narrative, paths, settings
 from .database import Database
 from .log_redaction import redact, redact_data
 from .subprocess_runner import spawn, worker_env, write_json_atomic
-from .task_model import TERMINAL_STATES, can_transition, is_terminal
+from .task_model import TERMINAL_STATES, can_transition, format_schedule, is_terminal
+from .work_progress import specific_failure
+
+_logger = logging.getLogger("courseark.scheduler")
 
 # 事件到状态/阶段的映射
 STAGE_EVENTS = {
@@ -57,6 +61,66 @@ _EVENT_HANDLERS = {
 
 # 不占用并发槽的状态：Worker 进程常驻（暂停等待恢复），但让出调度槽位
 _SLOT_EXEMPT_STATUSES = ("paused", "pausing")
+
+# Worker 没有正常收尾时的退出码 → 给用户看的原因与下一步。
+# 1 / 2 是 worker/runner.py 自己的返回值；其余大数是 Windows 的 NTSTATUS
+# （Python 在 Windows 上把它原样作为返回码交出来）。
+_WORKER_EXIT_HINTS = {
+    1: "任务执行中出错。多数是网络中断、登录失效或平台页面变化，请在任务详情的「日志」里查看最后几条记录",
+    2: "后台进程启动参数不完整（任务文件缺失或损坏），请重新创建任务",
+    0xC0000005: "后台进程发生内存访问错误，多为依赖库或系统环境问题；请到「设置 → 环境自检」检查运行环境",
+    0xC000013A: "后台进程被强行中断（常见于电脑休眠、关机或被安全软件结束），可以重新执行",
+    0xC0000142: "后台进程初始化失败，通常是系统资源不足或被安全软件拦截；请重启电脑后重试",
+    0xC0000409: "后台进程触发了系统的安全保护而终止，请查看日志；反复出现请到「设置 → 环境自检」检查运行环境",
+    0xC0000FD: "系统内存不足，后台进程无法继续；请关闭一些程序后重试",
+}
+
+
+def worker_exit_hint(exit_code) -> str:
+    """把 Worker 的退出码翻译成用户能据此行动的一句话；不认识的退出码给出通用建议。"""
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        return ""
+    if code in _WORKER_EXIT_HINTS:
+        return _WORKER_EXIT_HINTS[code]
+    if code < 0 or code > 256:
+        return "后台进程被系统终止（不是任务本身的错误）。请查看日志；反复出现请到「设置 → 环境自检」检查运行环境"
+    return "任务没有正常结束。请在任务详情的「日志」里查看最后几条记录"
+
+
+# 任务状态的中文名：控制被拒绝时的说明用，不再是裸的状态代码
+STATUS_LABELS = {
+    "pending": "排队中", "starting": "启动中", "logging_in": "正在登录",
+    "loading_courses": "正在读取课程", "running": "运行中", "pausing": "正在暂停",
+    "paused": "已暂停", "stopping": "正在停止", "succeeded": "已完成", "failed": "失败",
+    "stopped": "已停止", "interrupted": "已中断",
+}
+
+
+def control_refusal(command: str, status: str) -> str:
+    """某个任务当前状态不允许该操作时，告诉用户「为什么不行、该做什么」。"""
+    label = STATUS_LABELS.get(status, status or "未知状态")
+    if command == "pause":
+        if status == "paused":
+            return "任务已经处于暂停状态"
+        if status == "pausing":
+            return "任务正在暂停，请稍候"
+        if status == "pending":
+            return "排队中的任务还没有开始，不需要暂停；如果不想执行，请直接停止"
+        return f"任务当前是「{label}」，不能暂停"
+    if command == "resume":
+        if status == "pending":
+            return "排队中的任务开始后会自动运行，不需要手动继续"
+        if status in ("starting", "logging_in", "loading_courses", "running"):
+            return "任务正在运行中，不需要继续"
+        if status == "pausing":
+            return "任务正在暂停，等暂停完成后再继续"
+        return f"任务当前是「{label}」，不能继续"
+    # stop
+    if status in ("succeeded", "failed", "stopped", "interrupted"):
+        return f"任务已经结束（{label}），不需要停止；想再跑一次请用「重新执行」"
+    return f"任务当前是「{label}」，不能停止"
 
 
 class RunningTask:
@@ -117,6 +181,8 @@ class TaskManager:
                 return
             self._stopping.clear()
             self._recover_interrupted()
+            # 旧 Worker 已全部处理完，再清遗留文件（否则会删掉孤儿进程还在用的控制文件）
+            self._purge_stale_files()
             self._thread = threading.Thread(target=self._scheduler_loop, name="task-scheduler", daemon=True)
             self._thread.start()
 
@@ -148,9 +214,16 @@ class TaskManager:
                 handle.monitor.join(timeout=2)
 
     def _recover_interrupted(self):
-        """重启后清点非终态任务：标记 interrupted，并清理可能残留的孤儿进程"""
+        """重启后清点非终态任务：标记 interrupted，并清理可能残留的孤儿进程。
+
+        排队中（pending）的任务除外：它们本来就没有 Worker，不是「被打断」，
+        保持排队、由调度器接着执行。以前会把它们一并标成已中断——排了一晚上的队，
+        重启一次就全部作废。
+        """
         for task_id in self.db.active_task_ids():
             row = self.db.get_task(task_id)
+            if row and row.get("status") == "pending":
+                continue
             message = "WebUI 重启，未找到对应的 Worker 进程"
             if row and row.get("pid"):
                 alive = _pid_alive(row["pid"])
@@ -177,13 +250,16 @@ class TaskManager:
     # --------------------------------------------------------
 
     def create_run(self, tasks: list, run_id: str, note: str = "") -> dict:
-        self.db.create_run(run_id, len(tasks), source="web", note=note)
+        self.db.create_run_with_tasks(run_id, tasks, note=note)
         for task in tasks:
-            self.db.create_task(task)
+            name = task['course_name'] or task['course_id']
+            scheduled_at = task.get("not_before")
+            message = (f"任务已创建，将于 {format_schedule(scheduled_at)} 自动开始: {name}"
+                       if scheduled_at else f"任务已创建: {name}")
             self.db.add_event(task["id"], task["account_id"], "task_created",
-                              f"任务已创建: {task['course_name'] or task['course_id']}",
-                              level="info", stage="queue",
-                              payload={"feature": task["feature"], "run_id": run_id})
+                              message, level="info", stage="queue",
+                              payload={"feature": task["feature"], "run_id": run_id,
+                                       "not_before": scheduled_at or None})
         return self.db.get_run(run_id)
 
     def retry_task(self, task_id: str) -> dict:
@@ -193,23 +269,19 @@ class TaskManager:
         row = self.db.get_task(task_id)
         if not row:
             raise KeyError("任务不存在")
-        # 幂等：同一门「账号 + 课程 + 功能」已经有排队中的续跑任务时，直接返回它。
+        # 幂等：同一门「账号 + 课程 + 班级 + 功能」已经有在途任务时，直接复用它。
         # 实测（v2.5.4 取证）：原任务一直是 interrupted（retry 只新建不改原状态），
         # 于是总览的「继续执行」横幅长期存在，用户连点 26 次 → 9 秒内建了 26 个
         # 同课程任务 → 20 个 Worker 进程同时抓同一门课，平台必然判定脚本。
-        for pending in self.db.list_tasks({"status": "pending,starting,logging_in,"
-                                           "loading_courses,running,pausing,paused"},
-                                          limit=100):
-            if (pending["account_id"] == row["account_id"]
-                    and pending.get("course_id") == row.get("course_id")
-                    and pending.get("class_id") == row.get("class_id")
-                    and pending.get("feature") == row.get("feature")
-                    and pending["id"] != task_id):
-                return self.db.get_task(pending["id"])
-        account = self.db.get_account_snapshot(row["account_id"]) if hasattr(self.db, "get_account_snapshot") else None
+        # 这里按条件精确查询而不是扫「最近 100 条」：在途任务超过 100 条时后者会漏判。
+        duplicates = self.db.find_active_duplicate(
+            row["account_id"], row.get("course_id"), row.get("class_id"),
+            row.get("feature"), exclude_id=task_id)
+        if duplicates:
+            return duplicates[0]
         new_id = new_task_id()
         snapshot = self._load_params(row)
-        run_id = self.db.get_task(task_id)["run_id"]
+        run_id = row.get("run_id")
         self.db.create_task({
             "id": new_id,
             "run_id": run_id,
@@ -228,7 +300,6 @@ class TaskManager:
                           f"重试任务已创建（来源 {task_id[:8]}）", level="info", stage="queue")
         if row.get("run_id"):
             self.db.refresh_run_status(row["run_id"])
-        del account
         return self.db.get_task(new_id)
 
     @staticmethod
@@ -243,43 +314,96 @@ class TaskManager:
     # --------------------------------------------------------
 
     def _scheduler_loop(self):
-        last_prune = 0.0
+        last_maintenance = 0.0
         while not self._stopping.is_set():
             try:
                 self._tick()
-                # 事件保留期清理（T10）：每小时节流；失败只打日志，绝不影响调度
-                if time.time() - last_prune >= 3600:
-                    last_prune = time.time()
-                    try:
-                        days = int(settings.resolve("storage.log_retention_days", 7))
-                        self.db.prune_events(days)
-                    except Exception as exc:
-                        print(f"[scheduler] 事件清理失败: {exc}", file=sys.stderr)
-            except Exception as exc:  # 调度器不允许因单次异常退出
-                print(f"[scheduler] 调度异常: {exc}", file=sys.stderr)
+                # 定期维护（每小时）：事件保留期清理 + 已结束任务保留期清理
+                if time.time() - last_maintenance >= 3600:
+                    last_maintenance = time.time()
+                    self._run_maintenance()
+            except Exception:  # 调度器不允许因单次异常退出
+                _logger.exception("调度循环异常")
             self._stopping.wait(1.0)
+
+    def _run_maintenance(self):
+        """每小时一次的清理；任何一步失败只记日志，绝不影响调度。"""
+        try:
+            days = int(settings.resolve("storage.log_retention_days", 7) or 0)
+            removed = self.db.prune_events(days)
+            if removed:
+                _logger.info("已清理 %s 条超过 %s 天的事件", removed, days)
+        except Exception:
+            _logger.exception("事件保留期清理失败")
+        try:
+            removed = self.cleanup_expired_tasks()
+            if removed:
+                _logger.info("已按保留期删除 %s 个已结束任务", removed)
+        except Exception:
+            _logger.exception("已结束任务保留期清理失败")
+
+    def cleanup_expired_tasks(self) -> int:
+        """
+        按「已结束任务保留天数」删除历史任务及其事件；0 表示不自动清理。
+
+        分批删除（每批 500，单次最多 20 批），避免一次长时间占住数据库锁与调度线程。
+        """
+        try:
+            days = int(settings.resolve("storage.task_retention_days", 0) or 0)
+        except (TypeError, ValueError):
+            days = 0
+        if days <= 0:
+            return 0
+        cutoff = time.time() - days * 86400
+        removed = 0
+        for _ in range(20):
+            ids = self.db.terminal_task_ids_before(cutoff, limit=500)
+            if not ids:
+                break
+            removed += self.db.delete_tasks(ids)
+            for task_id in ids:
+                self._remove_task_files(task_id)
+            if len(ids) < 500:
+                break
+        return removed
+
+    # 每拍最多扫描的排队任务数：超过一页说明队很长，分页继续找可执行的任务
+    _SCAN_PAGE = 200
 
     def _tick(self):
         with self._lock:
             self._prune_finished()
             limit = int(settings.resolve("scheduler.max_active_workers", 8))
             active = self._active_slots()
-        if active >= limit:
+        free = limit - active
+        if free <= 0:
             return
         # 同账号串行：同一 Cookie 同时开多个任务时，请求速率会叠加到 ~2.5 req/s
         # （实测 3 个任务并发最容易触发 202）。这里让每条账号一次只占一个槽，
         # 排队的同账号任务等前一个结束；不同账号之间仍可并行。
         busy_accounts = self._busy_accounts()
-        for row in self.db.pending_tasks(limit=limit - active):
-            with self._lock:
-                if row["id"] in self._running:
-                    continue
-                if self._active_slots() >= limit:
-                    break
-                if row["account_id"] in busy_accounts:
-                    continue
-            busy_accounts.add(row["account_id"])
-            self._launch(row)
+        # 公平性：把全部排队任务分页扫完再决定，而不是只看最老的 free 条。
+        # 以前只取「最老的 N 条」然后跳过忙碌账号——当队首 N 条都属于同一个
+        # 正在运行的账号时，排在后面的其它账号任务永远轮不到（饿死）。
+        offset = 0
+        while free > 0:
+            page = self.db.pending_tasks(limit=self._SCAN_PAGE, offset=offset)
+            if not page:
+                return
+            for row in page:
+                with self._lock:
+                    if row["id"] in self._running:
+                        continue
+                    if self._active_slots() >= limit:
+                        return
+                    if row["account_id"] in busy_accounts:
+                        continue
+                busy_accounts.add(row["account_id"])
+                self._launch(row)
+                free -= 1
+                if free <= 0:
+                    return
+            offset += len(page)
 
     def _busy_accounts(self) -> set:
         """当前占用并发槽（非暂停态）的账号集合。"""
@@ -395,6 +519,7 @@ class TaskManager:
             "params": self._load_params(row),
             "llm": config.get("llm", {}),
             "question_bank_path": paths.QUESTION_BANK_FILE,
+            "question_bank_enabled": bool(question_bank.get("enabled", True)),
             "question_bank_auto_save": bool(question_bank.get("auto_save", True)),
             "control_path": paths.control_path(row["id"]),
             "task_dir": paths.TASK_DIR,
@@ -464,7 +589,11 @@ class TaskManager:
             elif exit_code == 3:
                 final, level, message = "stopped", "warning", "任务已停止"
             else:
-                final, level, message = "failed", "error", f"Worker 异常退出 (exit={exit_code})"
+                message = f"后台进程异常退出（退出码 {exit_code}）"
+                hint = worker_exit_hint(exit_code)
+                if hint:
+                    message += f"：{hint}"
+                final, level = "failed", "error"
             self.db.set_task_status(task_id, final, finished=True,
                                     error="" if final == "succeeded" else message)
             self._remember_status(task_id, final)
@@ -483,6 +612,7 @@ class TaskManager:
         if row and row.get("run_id"):
             self.db.refresh_run_status(row["run_id"])
         control.clear(task_id)
+        self._remove_task_files(task_id)
 
     def _handle_line(self, task_id: str, account_id: str, text: str):
         """解析单行输出：JSON 事件按协议处理，非 JSON 作为普通日志"""
@@ -571,7 +701,9 @@ class TaskManager:
             return
 
         fields = {}
-        if stage:
+        # 日志事件也带 stage=log，用它覆盖任务阶段会让详情显示「阶段 log」；
+        # 只让真正的业务阶段更新 stage
+        if stage and stage not in ("log", "raw", "monitor"):
             fields["stage"] = stage
 
         handler_name = _EVENT_HANDLERS.get(event)
@@ -674,11 +806,15 @@ class TaskManager:
         return True
 
     def _ev_task_failed(self, task_id, current, status, fields, stage, payload, message):
+        stats = self._load_json(current.get('stats_json'))
         if payload.get("stats"):
-            stats = self._load_json(current.get('stats_json'))
             stats.update(payload['stats'])
             self.db.update_task(task_id, stats_json=json.dumps(stats, ensure_ascii=False))
-        self._finish(task_id, "failed", payload.get("message") or message or "任务执行失败")
+        # Worker 收尾时只知道「有内容没完成」；具体是哪些任务点、为什么，
+        # 由已汇总的单元数据拼出来，列表和通知里直接能看到原因
+        error = specific_failure(payload.get("message") or message or "任务执行失败",
+                                 stats.get("work"))
+        self._finish(task_id, "failed", error)
         return True
 
     def _ev_task_stopped(self, task_id, current, status, fields, stage, payload, message):
@@ -773,8 +909,8 @@ class TaskManager:
         if not row:
             raise KeyError("任务不存在")
         status = row.get("status")
-        if status in ("succeeded", "failed", "stopped", "interrupted"):
-            raise ValueError("终态任务不可停止，可用重试创建新任务")
+        if status in TERMINAL_STATES:
+            raise ValueError(control_refusal("stop", status))
         control.write_command(task_id, control.STOP, reason="user")
         self.db.set_task_status(task_id, "stopping")
         self._remember_status(task_id, "stopping")
@@ -800,10 +936,8 @@ class TaskManager:
         if not row:
             raise KeyError("任务不存在")
         status = row.get("status")
-        if status in ("succeeded", "failed", "stopped", "interrupted"):
-            raise ValueError("终态任务不可控制")
-        if status not in allowed:
-            raise ValueError(f"当前状态({status})不允许该操作")
+        if status in TERMINAL_STATES or status not in allowed:
+            raise ValueError(control_refusal(command, status))
 
         if command == "pause":
             control.write_command(task_id, control.PAUSE, reason="user")
@@ -859,6 +993,240 @@ class TaskManager:
             "busy": slots,
             "workers": running,
         }
+
+    # --------------------------------------------------------
+    # 定时开始、排队信息
+    # --------------------------------------------------------
+
+    def schedule(self, task_id: str, not_before) -> dict:
+        """设置或取消排队中任务的定时开始时间；None / 0 表示取消（按排队顺序执行）。"""
+        row = self.db.get_task(task_id)
+        if not row:
+            raise KeyError("任务不存在")
+        if row.get("status") != "pending":
+            raise ValueError("只有排队中的任务可以设置定时开始时间；任务开始后不能再修改")
+        try:
+            value = float(not_before or 0)
+        except (TypeError, ValueError):
+            raise ValueError("定时开始时间格式不正确")
+        if value and value < time.time():
+            raise ValueError("定时开始时间已经过去，请选择将来的时间")
+        if value and value > time.time() + 366 * 86400:
+            raise ValueError("定时开始时间最多只能设置到一年以内")
+        stored = value or None
+        self.db.update_task(task_id, not_before=stored)
+        message = (f"已设置定时开始：{format_schedule(stored)}" if stored
+                   else "已取消定时开始，任务按排队顺序执行")
+        self.db.add_event(task_id, row["account_id"], "schedule_changed", message,
+                          level="info", stage="queue", payload={"not_before": stored})
+        return self.db.get_task(task_id)
+
+    def queue_info(self, rows: list) -> dict:
+        """
+        排队任务的位次与等待原因：{task_id: {position, reason, label}}。
+
+        只计算传入行里 status=pending 的任务。位次按调度顺序（先创建先执行）在
+        「已到开始时间」的排队任务里排；原因有四种：
+        scheduled（等定时）/ account_busy（同账号串行）/ slots_full（并发已满）/ starting（即将开始）。
+        """
+        wanted = {row["id"] for row in rows if row.get("status") == "pending"}
+        if not wanted:
+            return {}
+        queue = self.db.pending_queue()
+        if not queue:
+            return {}
+        with self._lock:
+            busy = self._busy_accounts()
+            slots = self._active_slots()
+        limit = max(1, int(settings.resolve("scheduler.max_active_workers", 8)))
+        now = time.time()
+        info, position = {}, 0
+        for item in queue:
+            due = float(item.get("not_before") or 0) <= now
+            if due:
+                position += 1
+            task_id = item["id"]
+            if task_id not in wanted:
+                continue
+            if not due:
+                info[task_id] = {"position": None, "reason": "scheduled", "not_before": item["not_before"],
+                                 "label": f"将于 {format_schedule(item['not_before'])} 自动开始"}
+            elif item["account_id"] in busy:
+                info[task_id] = {"position": position, "reason": "account_busy", "not_before": None,
+                                 "label": "同一账号的其它任务正在执行，结束后自动开始"}
+            elif position <= max(0, limit - slots):
+                info[task_id] = {"position": position, "reason": "starting", "not_before": None,
+                                 "label": "即将开始"}
+            else:
+                info[task_id] = {"position": position, "reason": "slots_full", "not_before": None,
+                                 "label": f"同时执行的任务数已满（{limit} 个），前面的任务结束后自动开始"}
+        return info
+
+    # --------------------------------------------------------
+    # 批量控制、删除历史
+    # --------------------------------------------------------
+
+    CONTROL_OPERATIONS = ("pause", "resume", "stop", "retry")
+
+    def control_many(self, task_ids: list, operation: str) -> dict:
+        """
+        批量下达控制命令。逐个执行，单个被拒绝不影响其余；
+        返回 {accepted, total, items: [{id, ok, status?, new_task_id?, reason?}]}。
+        """
+        if operation not in self.CONTROL_OPERATIONS:
+            raise ValueError("不支持的批量操作，只能是暂停、继续、停止或重新执行")
+        ids = list(dict.fromkeys(str(value) for value in task_ids if value))
+        # 「继续 / 重新执行」要先知道每个任务是否已结束：一次批量取回，不逐个查
+        known = ({row["id"]: row for row in self.db.get_tasks(ids)}
+                 if operation in ("resume", "retry") and ids else {})
+        items = []
+        for task_id in ids:
+            try:
+                if operation in ("resume", "retry"):
+                    row = known.get(task_id)
+                    if not row:
+                        raise KeyError("任务不存在")
+                    if row.get("status") in TERMINAL_STATES:
+                        # 已结束的任务「继续」等于用原参数重新执行（与单任务接口一致）
+                        new_row = self.retry_task(task_id)
+                        items.append({"id": task_id, "ok": True, "status": new_row.get("status"),
+                                      "new_task_id": new_row.get("id")})
+                        continue
+                    if operation == "retry":
+                        raise ValueError("只有已结束的任务可以重新执行")
+                row = getattr(self, operation)(task_id)
+                items.append({"id": task_id, "ok": True,
+                              "status": row.get("status") if isinstance(row, dict) else None})
+            except KeyError:
+                items.append({"id": task_id, "ok": False, "reason": "任务不存在（可能已被删除）"})
+            except (ValueError, RuntimeError) as exc:
+                items.append({"id": task_id, "ok": False, "reason": str(exc)})
+        accepted = sum(1 for item in items if item["ok"])
+        return {"accepted": accepted, "total": len(items),
+                "rejected": len(items) - accepted, "items": items}
+
+    def delete_tasks(self, task_ids: list) -> dict:
+        """
+        删除已结束的任务（连同事件与残留文件）。进行中的任务不删，逐条说明原因。
+        返回 {deleted, skipped: [{id, status, reason}]}。
+        """
+        ids = list(dict.fromkeys(str(value) for value in task_ids if value))
+        rows = {row["id"]: row for row in self.db.get_tasks(ids)}
+        removable, skipped = [], []
+        for task_id in ids:
+            row = rows.get(task_id)
+            if row is None:
+                skipped.append({"id": task_id, "status": None, "reason": "任务不存在"})
+            elif row.get("status") not in TERMINAL_STATES:
+                skipped.append({"id": task_id, "status": row.get("status"),
+                                "reason": "任务还没有结束，不能删除；请先停止它"})
+            else:
+                removable.append(task_id)
+        deleted = self.db.delete_tasks(removable) if removable else 0
+        for task_id in removable:
+            self._remove_task_files(task_id, control=True)
+        return {"deleted": deleted, "skipped": skipped}
+
+    def cleanup_history(self, status: str = "", account_id: str = "", feature: str = "",
+                        q: str = "", before=0, keep_latest: int = 0,
+                        preview: bool = False, task_ids: list = None) -> dict:
+        """
+        按条件清理已结束的任务。只碰终态任务——筛选条件里出现非终态状态直接拒绝，
+        避免把「清理历史」误用成「删除进行中的任务」。
+
+        给了 task_ids 时只在这些任务里挑（进行中的会被跳过并计数）；
+        keep_latest：无论条件如何，保留每个账号最近 N 条已结束记录（续跑入口在其中）。
+        """
+        if task_ids:
+            rows, skipped_active = [], 0
+            for row in self.db.get_tasks(task_ids):
+                if row.get("status") in TERMINAL_STATES:
+                    rows.append(row)
+                else:
+                    skipped_active += 1
+        else:
+            skipped_active = 0
+            wanted = [item for item in str(status or "").split(",") if item]
+            invalid = [item for item in wanted if item not in TERMINAL_STATES]
+            if invalid:
+                raise ValueError("只能清理已结束的任务（已完成 / 失败 / 已停止 / 已中断）")
+            filters = {"status": ",".join(wanted) or ",".join(TERMINAL_STATES),
+                       "account_id": account_id, "feature": feature, "q": q,
+                       "finished_before": before or None}
+            rows, offset = [], 0
+            while True:
+                page = self.db.list_tasks(filters, limit=500, offset=offset)  # 新的在前
+                rows.extend(page)
+                if len(page) < 500:
+                    break
+                offset += len(page)
+        try:
+            keep = max(0, int(keep_latest or 0))
+        except (TypeError, ValueError):
+            keep = 0
+        if keep:
+            seen = {}
+            kept_rows = []
+            for row in rows:  # rows 按创建时间从新到旧
+                count = seen.get(row["account_id"], 0)
+                if count < keep:
+                    seen[row["account_id"]] = count + 1
+                else:
+                    kept_rows.append(row)
+            rows = kept_rows
+        by_status = {}
+        for row in rows:
+            by_status[row["status"]] = by_status.get(row["status"], 0) + 1
+        summary = {"count": len(rows), "by_status": by_status,
+                   "skipped_active": skipped_active,
+                   "oldest": min((row.get("finished_at") or 0 for row in rows), default=None),
+                   "newest": max((row.get("finished_at") or 0 for row in rows), default=None)}
+        if preview:
+            return {"preview": True, **summary}
+        ids = [row["id"] for row in rows]
+        deleted = self.db.delete_tasks(ids) if ids else 0
+        for task_id in ids:
+            self._remove_task_files(task_id, control=True)
+        return {"preview": False, **summary, "deleted": deleted}
+
+    @staticmethod
+    def _remove_task_files(task_id: str, control: bool = False):
+        """任务文件里含有账号密码明文：Worker 退出或任务删除后立即清除。"""
+        targets = [paths.task_file_path(task_id)]
+        if control:
+            targets.append(paths.control_path(task_id))
+        for path in targets:
+            for name in (path, path + ".tmp"):
+                try:
+                    os.remove(name)
+                except OSError:
+                    pass
+
+    def _purge_stale_files(self):
+        """
+        启动时清掉上一次运行遗留的任务文件与控制文件。
+
+        此时所有旧 Worker 都已被 _recover_interrupted 处理（孤儿进程已终止），
+        这些文件不会再被读取；而任务文件里有账号密码明文，不该一直留在磁盘上。
+        """
+        for folder, pattern in ((paths.TASK_DIR, _TASK_FILE_NAME), (paths.CONTROL_DIR, None)):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                if not name.endswith(".json") and not name.endswith(".json.tmp"):
+                    continue
+                if pattern and not pattern.match(name):
+                    continue
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+
+
+# 任务 id 是 32 位十六进制；同目录下还有 sync-/session-/catalog- 开头的其它作业文件，不归调度器管
+_TASK_FILE_NAME = re.compile(r"^[0-9a-f]{32}\.json(\.tmp)?$")
 
 
 # ============================================================

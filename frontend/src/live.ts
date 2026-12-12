@@ -79,7 +79,7 @@ export function focusTask(tasks: Task[]): Task | undefined {
   );
 }
 
-// —— T8.8 日志分页纯函数（TaskDrawer 检索逻辑的可测形态） ——
+// —— 日志分页与逐题筛选的纯函数（LogViewer / AnswerPanel 使用，均有单测） ——
 
 /** 合并日志页：按 id 去重追加（游标翻页可能与服务端窗口重叠）。 */
 export function appendEventPage<T extends { id: number }>(
