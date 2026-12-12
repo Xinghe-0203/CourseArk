@@ -1,0 +1,95 @@
+name: Build and publish desktop release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.12"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+
+      - name: Install npm dependencies
+        shell: pwsh
+        run: |
+          npm --prefix frontend ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix desktop ci
+
+      - name: Build desktop installers
+        shell: pwsh
+        run: |
+          $packageVersion = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "v$packageVersion") {
+            throw "The release tag must match desktop/package.json version $packageVersion."
+          }
+          $env:AUTOCXWEBUI_BUILD_PYTHON = (Get-Command python).Source
+          npm --prefix desktop run dist:win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify packaged application
+        shell: pwsh
+        run: |
+          npm --prefix desktop test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix desktop run smoke:runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix desktop run smoke:packaged
+
+      - name: Prepare release checksums and notes
+        shell: pwsh
+        run: |
+          $files = @(
+            "desktop/dist/CourseArk-$env:GITHUB_REF_NAME-Setup.exe",
+            "desktop/dist/CourseArk-$env:GITHUB_REF_NAME-Portable.exe"
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) { throw "Build artifact missing: $file" }
+          }
+          Get-FileHash $files -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content desktop/dist/SHA256SUMS.txt -Encoding ascii
+          "## CourseArk $env:GITHUB_REF_NAME" | Set-Content desktop/dist/release-notes.md
+          "" | Add-Content desktop/dist/release-notes.md
+          "Windows x64 installers built from this release commit." | Add-Content desktop/dist/release-notes.md
+          "" | Add-Content desktop/dist/release-notes.md
+          "[Read the README and view UI screenshots](https://github.com/Xinghe-0203/CourseArk/tree/main)." | Add-Content desktop/dist/release-notes.md
+
+      - name: Upload and publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag --repo Xinghe-0203/CourseArk
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo Xinghe-0203/CourseArk --draft --title "课舟 CourseArk $tag" --notes-file desktop/dist/release-notes.md
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload $tag desktop/dist/CourseArk-$tag-Setup.exe desktop/dist/CourseArk-$tag-Portable.exe desktop/dist/SHA256SUMS.txt --repo Xinghe-0203/CourseArk --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release edit $tag --repo Xinghe-0203/CourseArk --draft=false --latest --notes-file desktop/dist/release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release view $tag --repo Xinghe-0203/CourseArk
