@@ -19,7 +19,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22.12"
+          node-version: "22"
           cache: npm
           cache-dependency-path: |
             frontend/package-lock.json
@@ -37,6 +37,10 @@ jobs:
           npm --prefix frontend ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm --prefix desktop ci
+
+      - name: Download Electron runtime
+        shell: pwsh
+        run: npm --prefix desktop exec -- install-electron
 
       - name: Build desktop installers
         shell: pwsh
