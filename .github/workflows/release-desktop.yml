@@ -12,12 +12,16 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
     steps:
       - name: Check out release source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: npm
@@ -26,7 +30,7 @@ jobs:
             desktop/package-lock.json
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           architecture: x64
@@ -37,6 +41,15 @@ jobs:
           npm --prefix frontend ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm --prefix desktop ci
+
+      - name: Run frontend and backend tests
+        shell: pwsh
+        run: |
+          npm --prefix frontend test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -r requirements-dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest tests cli_copy/tests -q
 
       - name: Download Electron runtime
         shell: pwsh
@@ -76,11 +89,19 @@ jobs:
           Get-FileHash $files -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content desktop/dist/SHA256SUMS.txt -Encoding ascii
-          "## CourseArk $env:GITHUB_REF_NAME" | Set-Content desktop/dist/release-notes.md
-          "" | Add-Content desktop/dist/release-notes.md
-          "Windows x64 installers built from this release commit." | Add-Content desktop/dist/release-notes.md
-          "" | Add-Content desktop/dist/release-notes.md
-          "[Read the README and view UI screenshots](https://github.com/Xinghe-0203/CourseArk/tree/main)." | Add-Content desktop/dist/release-notes.md
+          $tag = $env:GITHUB_REF_NAME
+          $sections = (Get-Content docs/CHANGELOG.md -Raw -Encoding utf8) -split '(?m)(?=^## v\d)'
+          $section = $sections | Where-Object { $_.StartsWith("## $tag ") } | Select-Object -First 1
+          $summary = if ($section) { ($section -split '(?m)^---\s*$', 2)[0].Trim() } else { "## CourseArk $tag" }
+          @(
+            $summary
+            ""
+            "### Windows x64"
+            ""
+            "下载 **Setup.exe** 安装到本机，或下载 **Portable.exe** 免安装运行。可使用 **SHA256SUMS.txt** 核对文件完整性。"
+            ""
+            "[使用说明与界面截图](https://github.com/$env:GITHUB_REPOSITORY/tree/$tag#readme)"
+          ) | Set-Content desktop/dist/release-notes.md -Encoding utf8
 
       - name: Upload and publish GitHub release
         shell: pwsh

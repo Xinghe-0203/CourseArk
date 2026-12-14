@@ -126,15 +126,25 @@ function etaText(task: Task): string {
             </div>
           </td>
           <td>
+            <template v-if="task.status === 'failed' && task.stats?.quiz_failure">
+              <span class="small" :title="task.error">{{ task.stats.quiz_failure.reason }}</span>
+              <span class="cell-sub">
+                {{ task.stats.quiz_failure.retried ? "已重试 1 次" : "未自动重试" }}
+                <template v-if="task.stats.quiz_failure.remaining">
+                  · {{ task.stats.quiz_failure.remaining }} 个测验未开始
+                </template>
+              </span>
+            </template>
             <span
-              v-if="task.error || task.issues?.summary"
+              v-else-if="task.error || task.issues?.summary"
+              :title="task.error || task.issues?.summary"
               class="small"
               style="color: var(--text-secondary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden"
             >
               {{ task.error || task.issues?.summary }}
             </span>
             <span v-else class="muted small no-reason">—</span>
-            <span v-if="task.issues && task.issues.count" class="cell-sub">
+            <span v-if="!task.stats?.quiz_failure && task.issues?.count" class="cell-sub">
               未完成 {{ task.issues.count }} 项
             </span>
           </td>

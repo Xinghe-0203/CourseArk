@@ -99,6 +99,10 @@ def describe(event: str, message: str, level: str = "info", stage: str = "",
     text = _clean(message)
     name = _extract_name(message)
 
+    if event == "quiz_retry":
+        return {"kind": "notice", "actor": "章节测验", "title": "等待重试测验",
+                "detail": text, "level": "warning"}
+
     # ---- 平台验证（连续反爬）----
     if event == "antispider_required":
         return {

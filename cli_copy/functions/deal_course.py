@@ -125,17 +125,21 @@ class DealCourse:
                     return item.get('job_count') == 0
         return False
 
-    def deal_chapter(self, chapter_item: dict) -> list:
+    def deal_chapter(self, chapter_item: dict, *, strict: bool = False) -> list:
         """
         处理单个章节，获取其媒体附件列表
 
         Args:
             chapter_item: 章节字典，需包含knowledge_id
+            strict: 刷新测验时由调用方统一重试，禁止吞掉错误或使用不完整的页面
 
         Returns:
             list: 媒体附件列表
         """
-        page_count = self._safe_read_card_count(chapter_item.get("knowledge_id"))
+        read = doGet if strict else self._safe_doGet
+        knowledge_id = chapter_item.get("knowledge_id")
+        page_count = (self._safe_read_card_count(knowledge_id, strict=True) if strict
+                      else self._safe_read_card_count(knowledge_id))
         attach_list = []
         not_open = False
         failed_pages: list[str] = []
@@ -146,14 +150,16 @@ class DealCourse:
                               f"clazzid={self.class_id}&courseid={self.course_id}"
                               f"&knowledgeid={chapter_item.get('knowledge_id')}"
                               f"&num={page}&ut=s&cpi={self.cpi}&v=20160407-1")
-                medias_rsp = self._safe_doGet(medias_url, self.user.headers)
+                medias_rsp = read(medias_url, self.user.headers)
                 if not medias_rsp:
-                    raise RuntimeError("响应为空")
+                    raise RequestException("章节任务页返回空响应")
                 if "章节未开放" in medias_rsp:
                     not_open = True
                     break
                 attach_list.extend(parse_cards(medias_rsp))
             except Exception as e:
+                if strict:
+                    raise
                 # 此前只记 debug 并静默跳过：章节悄悄丢任务点，最后表现成
                 # 「平台还有 N 个任务点未完成但识别不到」这类迷惑性失败。
                 # 升级为 warning + 结构化事件，让任务详情直接可见根因。
@@ -173,7 +179,6 @@ class DealCourse:
                     break
                 continue
         if failed_pages:
-            from core import runtime
             runtime.emit("chapter_warning",
                          f"章节'{chapter_name}'有 {len(failed_pages)} 页任务数据读取失败",
                          stage="chapter", level="warning",
@@ -223,14 +228,17 @@ class DealCourse:
         return (f"连续 {client.antispider_streak} 次触发平台反爬验证，"
                 f"请在浏览器打开学习通完成人机验证后再执行本课程")
 
-    def _safe_read_card_count(self, knowledge_id) -> int:
+    def _safe_read_card_count(self, knowledge_id, *, strict: bool = False) -> int:
         """安全获取章节的总页码数"""
         _url = 'https://mooc1.chaoxing.com/mycourse/studentstudyAjax?'
         data = (f"courseId={self.course_id}&clazzid={self.class_id}"
                 f"&chapterId={knowledge_id}&cpi={self.cpi}"
                 f"&verificationcode=&mooc2=1")
-        rsp = self._safe_doGet(_url + data, self.user.headers)
+        read = doGet if strict else self._safe_doGet
+        rsp = read(_url + data, self.user.headers)
         if not rsp:
+            if strict:
+                raise RequestException("章节目录返回空响应")
             return 0
         rsp_HTML = etree.HTML(rsp)
         card_count_str = xpath_first(rsp_HTML, "//input[@id='cardcount']/@value")

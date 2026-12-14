@@ -33,6 +33,17 @@ Electron ── Python runtime ── FastAPI ── Vue 页面
 
 每项任务按账号、课程和模块隔离执行；数据库保存任务状态、事件、设置和答题缓存。Worker 通过本机数据目录与服务共享运行状态。桌面版的 FastAPI 仅监听 `127.0.0.1`。
 
+## 章节测验刷新与重试（v3.0.1）
+
+`CourseExecution.run` 在视频批次结束后使用 `QuizReader` 读取原计划中的章节测验。仅执行章节测验时，首次读取沿用本轮刚发现的任务点。独立作业和考试有各自的入口。
+
+1. **核对课程和任务。** `QuizReader._refresh` 重新读取课程列表，精确匹配课程 ID 和班级 ID，更新课程参数和章节目录。按需读取含待做测验的章节，按章节 ID 与 `work_id` 匹配原任务点。再次刷新时清空章节卡片缓存。平台已确认完成的任务点直接计入「此前已完成」。
+2. **限制读取重试。** `single_attempt_reads()` 和 `deal_chapter(strict=True)` 将读取重试交给 `QuizReader.read` 统一处理。每个测验遇到可恢复的读取错误时最多重试一次，重试从刷新课程开始。普通网络故障等待 2 秒。允许重试的 HTTP 403 遵守共享冷却时间，整批测验最多等待一次。登录失效、需要人工验证或冷却被延长时停止。等待使用 `runtime.sleep`，用户可以暂停或停止。
+3. **区分读取与提交。** `DealExam.read_work` 只读取题目和页面表单，成功后才调用 `answer_prepared`。读取重试不会重复作答或提交。`_post_submission` 仅在建立连接超时或提交端点直接返回 404 时再试一次。响应超时或跳转后返回 404 时，交卷结果可能已生效，因此不自动重交。
+4. **记录进度。** 等待前发送 `quiz_retry` 事件，包含测验名和预计重试时间 `retry_at`。读取最终失败时，当前任务点收到一次 `work_result`（`blocked`），后续测验保持 `pending`。Worker 捕获 `QuizStopped` 后通过 `task_failed` 保存 `stats.quiz_failure`，其中 `name`、`reason`、`retried`、`remaining` 分别表示测验名称、可展示的原因、是否重试过读取及后续未开始的测验数。
+
+回归测试见 [测验刷新与提交边界](../tests/test_quiz_refresh.py) 和 [任务事件与界面数据](../tests/test_v3_tasks.py)。
+
 ## 答题链路（v2.1）
 
 ```text
@@ -265,7 +276,7 @@ Worker 通过 `runtime.emit` 写事件，`app/database.py` 落库，`app/narrati
 - **主题与通知**：`services/theme.ts`（light/dark/auto + localStorage）；`services/notify.ts`（任务结束发本机通知，页面在前台时不打扰；权限由设置页按钮申请）。
 - **运行条**：贴底、不遮挡内容，替代旧版三个页面内浮动小窗（进度 / 逐题 / 告警）与顶栏小窗开关；折叠状态存 localStorage；总览页自身有执行面板时不再显示。
 - **任务详情**：右侧抽屉，五个页签（概览 / 任务点 / 答题 / 日志 / 参数）；打开期间按 `eventRevision` 与 `revision` 合并刷新（500ms 防抖），日志页只在默认筛选时自动刷新，避免打断正在翻日志的人。
-- **失败原因展示**：列表用 `issues.summary`（一句话）与未完成项数；详情用 `issues.items`（逐项 `detail`）；任务点页签用 `units`（计划顺序、`status_label`、`detail`）。
+- **失败原因展示**　章节测验中断时，列表和详情优先展示 `stats.quiz_failure` 中的原因、重试记录及后续未开始的数量。其他任务沿用 `error`、`issues.summary` 与 `issues.items`。任务点页签用 `units` 展示计划顺序、`status_label` 和 `detail`。
 - **执行记录**：`GET /api/tasks/{id}` 的 `unit_timeline` 从 `work_started/work_result` 事件恢复每个任务点的执行过程（`name/kind/status/detail/ts`）；「此前已完成」单列为 `already_done`，不与本次成功混淆。前端按任务点取最新一条，并用 `units` 补齐旧任务/事件已清理的记录；运行中的任务额外显示「执行中」及其实时说明。
 - **目录读取阶段**：`work_plan` 之前任务点范围未知，概览用 `stats.activity`（`chapter_started` 的 `current/total`）显示「读取课程目录」进度；该阶段被停止时明确说明尚未处理任务点，避免 0/0 看起来像卡死。
 - **视频网络中断**：`core.exceptions.is_network_error` 统一识别 DNS/连接/TLS/超时；网络失败先等 5 秒重试一次，重试后仍连续 3 个失败才取消后续视频并抛 `NetworkException`，已完成的计数保留；Worker 顶层把网络异常翻译成可执行提示。

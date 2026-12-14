@@ -1,7 +1,7 @@
 """网页课程执行：先发现工作范围，再按稳定 ID 执行并确认结果。"""
 from core import runtime
 from core.chapter_parser import work_id
-from core.exceptions import RequestException
+from core.exceptions import AntispiderException, LoginException, QuizStopped, RequestException
 from media.video import Video
 from media.live import Live
 from media.work import Work
@@ -56,6 +56,14 @@ class CourseExecution:
             self.stats['skipped'] += 1
             if self.ui is not None:
                 self.ui.count_skipped()
+
+    def _already_done(self, job):
+        self.stats['already_done'] += 1
+        runtime.emit('work_result', '此前已完成', stage=job['kind'],
+                     payload={'id': job['id'], 'name': job['name'], 'status': 'succeeded',
+                              'already_done': True, 'detail': '平台已确认完成，本次未重复处理'})
+        if self.ui is not None:
+            self.ui.task_already_done(job['name'], job['kind'])
 
     def discover(self):
         h = self.handler
@@ -142,7 +150,6 @@ class CourseExecution:
         # 章节抓取阶段连续反爬：平台要求人工验证，继续跑只会把剩下的章节
         # 也耗在冷却里（实测单章 49 分钟）。这里直接终止并给出明确结论。
         if getattr(h, 'antispider_blocked', False):
-            from core.exceptions import AntispiderException
             from core.request_client import get_client
             client = get_client()
             raise AntispiderException(
@@ -159,13 +166,7 @@ class CourseExecution:
             runtime.checkpoint()
             media, kind, defaults = job['media'], job['kind'], job['defaults']
             if media is not None and (media.get('job') is None or media.get('job') is False or media.get('isPassed') is True):
-                self.stats['already_done'] += 1
-                runtime.emit('work_result', '此前已完成', stage=kind,
-                             payload={'id': job['id'], 'name': job['name'], 'status': 'succeeded',
-                                      'already_done': True,
-                                      'detail': '平台记录这个任务点此前已完成，本次未重复处理'})
-                if self.ui is not None:
-                    self.ui.task_already_done(job['name'], kind)
+                self._already_done(job)
                 continue
             # 「开始处理」只在真正要做的时刻上报：视频等批量任务此刻只是入队，
             # 以前在这里就把 72 个任务点全标成「进行中」，看起来像全都卡住了
@@ -207,23 +208,45 @@ class CourseExecution:
             self.stats['failed'] += result['failed']
         if exams:
             from functions.deal_exam import DealExam
+            from functions.quiz_read import QuizReader, read_failure
             exam = DealExam(h.user, h.course, h.log, h.ui)
-            for job in exams:
+            reader = QuizReader(h, after_video=bool(videos))
+            for index, job in enumerate(exams):
                 runtime.checkpoint()
+                remaining = len(exams) - index - 1
                 runtime.emit('work_started', '正在处理任务', stage='work',
                              payload={'id': job['id'], 'name': job['name'],
                                       'kind': 'work', 'status': 'running'})
                 try:
                     exam.active_unit_id = job['id']
-                    result = exam.answer_work(job['media'], job['defaults'], job['chapter']) or {}
+                    current, prepared = reader.read(exam, job, remaining)
+                    if prepared is None:
+                        self._already_done(job)
+                        continue
+                    runtime.checkpoint()
+                    result = exam.answer_prepared(**prepared)
                     if h.ui:
                         h.ui.record_exam_result(*(result.get(k, 0) for k in ('questions', 'cache_hits', 'llm_calls', 'random_answers', 'submit_ok', 'submit_fail')))
+                    if result.get('stop_quizzes'):
+                        raise QuizStopped(result['submit_error'], job['name'], reader.retried, remaining)
                     answered_all = result.get('questions', 0) > 0 and result.get('submit_ok', 0) == result.get('questions') and not result.get('submit_fail')
-                    ok = answered_all and Work(job['media'], h.user.headers, job['defaults'], h.course_id).do_finish()
-                    self.result(job, 'succeeded' if ok else 'blocked',
-                                '测验任务点已确认' if ok else self._quiz_blocked_reason(result))
+                    if not answered_all:
+                        self.result(job, 'blocked', self._quiz_blocked_reason(result))
+                        continue
+                    ok = Work(current['media'], h.user.headers, current['defaults'], h.course_id).do_finish()
+                    self.result(job, 'succeeded' if ok else 'blocked', '测验任务点已确认' if ok else
+                                '答案已提交，平台尚未确认任务点完成，请在学习通核对')
+                except QuizStopped as exc:
+                    self.result(job, 'blocked', exc.info['reason'])
+                    raise
+                except (AntispiderException, LoginException) as exc:
+                    reason, _ = read_failure(exc)
+                    detail = f'提交或确认测验时受阻，{reason}。请在学习通核对提交状态'
+                    self.result(job, 'blocked', detail)
+                    raise QuizStopped(detail, job['name'], reader.retried, remaining) from None
                 except Exception as exc:
-                    self.result(job, 'failed', f'测验处理失败：{exc}')
+                    reason, _ = read_failure(exc, fallback='处理异常')
+                    self.result(job, 'failed', f'测验处理失败，{reason}')
         # 计数已在每个任务点完成时增量上报（record_course_result 只在收尾
         # 补报会让长课程在几小时内一直显示 0）
         return {**self.stats, 'chapters': len(h.mission_list)}

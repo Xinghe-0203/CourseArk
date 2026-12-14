@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -597,7 +598,10 @@ def test_tests_never_start_a_real_worker(sandbox):
 
 def test_health_reports_version_and_uptime(app_client):
     data = app_client.get("/api/health").json()
-    assert data["version"] == __version__ == "3.0.0"
+    assert data["version"] == __version__
+    for package in ("desktop", "frontend"):
+        manifest = Path(__file__).resolve().parents[1] / package / "package.json"
+        assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == __version__
     assert isinstance(data["uptime_seconds"], int) and data["uptime_seconds"] >= 0
 
 

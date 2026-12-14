@@ -93,6 +93,7 @@ onUnmounted(() => {
 
 const current = computed(() => task.value);
 const stats = computed<Record<string, unknown>>(() => (current.value?.stats || {}) as Record<string, unknown>);
+const quizFailure = computed(() => current.value?.status === "failed" ? current.value.stats?.quiz_failure : undefined);
 
 function num(key: string): number {
   const value = Number(stats.value[key] ?? 0);
@@ -416,20 +417,29 @@ function copyParams() {
 
       <!-- 失败/中断原因 -->
       <Callout
-        v-if="current.error || current.issues"
+        v-if="quizFailure || current.error || current.issues"
         :level="current.status === 'failed' ? 'error' : 'warning'"
-        :title="current.status === 'failed' ? '为什么失败' : '任务未完成的部分'"
+        :title="quizFailure ? '测验中断 · ' + quizFailure.name : current.status === 'failed' ? '为什么失败' : '任务未完成的部分'"
       >
-        <span>{{ current.error || current.issues?.summary }}</span>
-        <ul v-if="current.issues?.items?.length" class="small" style="margin: 6px 0 0; padding-left: 18px">
+        <template v-if="quizFailure">
+          <div>{{ quizFailure.reason }}</div>
+          <div class="row wrap small muted" style="margin-top: 6px; gap: 4px 14px">
+            <span>{{ quizFailure.retried ? "已自动重试 1 次" : "未自动重试" }}</span>
+            <span v-if="quizFailure.remaining">后续 {{ quizFailure.remaining }} 个测验未开始</span>
+            <span v-if="current.progress.completed">已保留 {{ current.progress.completed }} 个已完成任务点</span>
+          </div>
+        </template>
+        <span v-else>{{ current.error || current.issues?.summary }}</span>
+        <ul v-if="!quizFailure && current.issues?.items?.length" class="small" style="margin: 6px 0 0; padding-left: 18px">
           <li v-for="unit in current.issues.items.slice(0, 4)" :key="unit.id">
             {{ unit.kind_label }}「{{ unit.name }}」：{{ unit.detail }}
           </li>
         </ul>
-        <template v-if="canRetry || current.issues" #actions>
+        <template v-if="canRetry || current.issues || quizFailure" #actions>
           <button v-if="canRetry" class="btn sm primary" @click="operation('retry')">
             <RotateCcw :size="13" />重新执行
           </button>
+          <button v-if="quizFailure" class="btn sm secondary" @click="tab = 'logs'">查看日志</button>
           <button v-if="current.issues" class="btn sm secondary" @click="dismissResumeTask(current.id)">
             不再提醒这个任务
           </button>

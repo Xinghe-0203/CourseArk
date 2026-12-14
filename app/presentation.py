@@ -36,6 +36,9 @@ HIDDEN_EVENTS = ('log', 'task_progress', 'media_progress')
 
 
 def _categorize(event: str, level: str, message: str, stage: str) -> str:
+    if event == 'quiz_retry':
+        # 重试由执行器安排，此时无需用户手动操作。
+        return 'exam'
     category = EVENT_CATEGORIES.get(event)
     text = str(message or '')
     # 失败原因比事件名更能说明该去修什么，所以先按关键词细化一次

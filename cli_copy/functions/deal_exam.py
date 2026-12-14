@@ -16,6 +16,8 @@ import re
 import time
 from urllib.parse import urlencode
 
+import requests
+
 from core import runtime
 from core.answer_quality import encoding_issues as _encoding_issues
 from core.runtime import logger
@@ -23,6 +25,7 @@ from lxml import etree
 
 from core import work_form
 from core.config import Config
+from core.exceptions import AntispiderException, LoginException, RequestException
 from core.font_decoder import FontDecoder, SECRET_FONT_PREDICATE
 from functions.deal_course import _clean_name
 from core.request_client import get as doGet, post as doPost, xpath_first
@@ -177,9 +180,13 @@ class DealExam:
         Returns:
             dict: 统计信息
         """
-        empty_stats = {"questions": 0, "cache_hits": 0, "llm_calls": 0,
-                       "random_answers": 0, "submit_ok": 0, "submit_fail": 0}
-        jobid = attachment.get("jobid", "")
+        return self.answer_prepared(**self.read_work(attachment, defaults, chapter))
+
+    def read_work(self, attachment: dict, defaults: dict, chapter: dict) -> dict:
+        """只读取测验。重试边界在生成答案与提交之前。"""
+        jobid = attachment.get("jobid") or (attachment.get("property") or {}).get("jobid", "")
+        if not jobid:
+            raise RequestException("测验缺少任务编号，请在学习通核对")
         work_id = jobid.replace("work-", "") if jobid.startswith("work-") else jobid
         media_name = _clean_name(
             attachment.get("property", {}).get("name")) or chapter.get("name", "未知作业")
@@ -190,17 +197,15 @@ class DealExam:
 
         # 获取加密参数
         enc = attachment.get("enc") or self._find_enc(jobid)
-        ktoken = defaults.get("ktoken") or self._find_ktoken(jobid)
+        ktoken = defaults.get("ktoken") or self._find_ktoken(jobid, enc)
 
         # 获取作业题目
         result = self._fetch_work_questions(work_id, jobid, defaults, enc, ktoken)
-        if not result:
-            self.log.warning(f"'{media_name}' 未获取到题目")
-            return empty_stats
+        if not result or not result[0]:
+            raise RequestException("测验接口和详情页均未返回可识别的题目")
         questions, hidden_fields, page_form = result
-
-        return self._answer_and_submit(
-            questions, hidden_fields, media_name,
+        return dict(
+            questions=questions, hidden_fields=hidden_fields, media_name=media_name,
             work_id=work_id, defaults=defaults, jobid=jobid, enc=enc, ktoken=ktoken,
             page_form=page_form,
         )
@@ -251,13 +256,13 @@ class DealExam:
         jobid = hidden_fields.get("originJobId") or hidden_fields.get("jobid") or job_id_from_work(work_id)
         enc = hidden_fields.get("enc") or work_item.get("enc", "")
 
-        return self._answer_and_submit(
+        return self.answer_prepared(
             questions, hidden_fields, media_name,
             work_id=work_id, defaults=defaults, jobid=jobid, enc=enc, ktoken=None,
             page_form=page_form, page_url=page_url,
         )
 
-    def _answer_and_submit(self, questions: list, hidden_fields: dict, media_name: str,
+    def answer_prepared(self, questions: list, hidden_fields: dict, media_name: str,
                            work_id: str, defaults: dict, jobid: str,
                            enc: str | None, ktoken: str | None,
                            page_form: dict = None, page_url: str = "",
@@ -274,6 +279,7 @@ class DealExam:
         counters = {"cache": 0, "llm": 0, "random": 0}
         answers_by_pos: list[dict | None] = [None] * total
         self.submit_error = ""
+        self.stop_quizzes = False
 
         def _record(pos: int, ans: dict | None):
             """记录一题结果并发该题的实时事件（进度 + 逐题明细 + 统计）。"""
@@ -399,7 +405,8 @@ class DealExam:
             "submit_ok": submit_ok,
             "submit_fail": submit_fail,
             "unreadable": unreadable_count,
-            "submit_error": getattr(self, "submit_error", ""),
+            "submit_error": self.submit_error,
+            "stop_quizzes": self.stop_quizzes,
         }
 
     def _emit_answer_result(self, question: dict, answer: dict | None, index: int,
@@ -556,11 +563,7 @@ class DealExam:
         if ktoken:
             query["ktoken"] = ktoken
         url = f"{WORK_PAGE_URL}?{urlencode(query)}"
-        try:
-            rsp = doGet(url=url, headers=self.headers)
-        except Exception as e:
-            logger.debug(f"作业详情页读取失败: {e}")
-            return None
+        rsp = doGet(url=url, headers=self.headers)
         if not rsp:
             return None
         try:
@@ -572,54 +575,47 @@ class DealExam:
             hidden = self._extract_form_hidden_fields(decoded)
             form = work_form.parse_form(decoded, base_url=url)
             return (questions, hidden, form)
-        except Exception as e:
-            logger.debug(f"作业详情页解析失败: {e}")
-            return None
+        except Exception as exc:
+            raise RequestException("测验详情页解析失败") from exc
 
     def _find_enc(self, jobid: str) -> str | None:
         """查找作业的enc加密参数"""
-        try:
-            _url = (f"https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse?"
-                    f"courseid={self.course_id}&clazzid={self.class_id}"
-                    f"&cpi={self.cpi}&ut=s&t={int(time.time() * 1000)}")
-            rsp = doGet(url=_url, headers=self.headers)
-            if not rsp:
-                return None
-            enc_match = re.findall(rf'{re.escape(jobid)}.*?enc[=:]["\']?([a-f0-9]+)', rsp, re.IGNORECASE)
-            if enc_match:
-                return enc_match[0]
-            enc_match = re.findall(r'"enc"\s*:\s*"([a-f0-9]+)"', rsp)
-            if enc_match:
-                return enc_match[0]
-            enc_match = re.findall(r'enc=([a-f0-9]+)', rsp)
-            if enc_match:
-                return enc_match[0]
-        except Exception as e:
-            logger.debug(f"查找 enc 失败: {e}")
+        _url = (f"https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse?"
+                f"courseid={self.course_id}&clazzid={self.class_id}"
+                f"&cpi={self.cpi}&ut=s&t={int(time.time() * 1000)}")
+        rsp = doGet(url=_url, headers=self.headers)
+        if not rsp:
+            return None
+        enc_match = re.findall(rf'{re.escape(jobid)}.*?enc[=:]["\']?([a-f0-9]+)', rsp, re.IGNORECASE)
+        if enc_match:
+            return enc_match[0]
+        enc_match = re.findall(r'"enc"\s*:\s*"([a-f0-9]+)"', rsp)
+        if enc_match:
+            return enc_match[0]
+        enc_match = re.findall(r'enc=([a-f0-9]+)', rsp)
+        if enc_match:
+            return enc_match[0]
         return None
 
-    def _find_ktoken(self, jobid: str) -> str | None:
+    def _find_ktoken(self, jobid: str, enc: str | None) -> str | None:
         """查找作业的ktoken参数"""
-        try:
-            work_id = jobid.replace("work-", "") if jobid.startswith("work-") else jobid
-            _url = (f"https://mooc1.chaoxing.com/mooc-ans/work/doHomeWorkNew?"
-                    f"workId={work_id}&courseid={self.course_id}"
-                    f"&clazzid={self.class_id}&ut=s&cpi={self.cpi}"
-                    f"&enc={self._find_enc(jobid) or ''}")
-            rsp = doGet(url=_url, headers=self.headers)
-            if not rsp:
-                return None
-            m = re.search(r'ktoken["\']?\s*[:=]\s*["\']([^"\']+)["\']', rsp)
-            if m:
-                return m.group(1)
-            m = re.search(r'"ktoken"\s*:\s*"([^"]+)"', rsp)
-            if m:
-                return m.group(1)
-            m = re.search(r'ktoken=([a-f0-9]+)', rsp)
-            if m:
-                return m.group(1)
-        except Exception as e:
-            logger.debug(f"查找 ktoken 失败: {e}")
+        work_id = jobid.replace("work-", "") if jobid.startswith("work-") else jobid
+        _url = (f"https://mooc1.chaoxing.com/mooc-ans/work/doHomeWorkNew?"
+                f"workId={work_id}&courseid={self.course_id}"
+                f"&clazzid={self.class_id}&ut=s&cpi={self.cpi}"
+                f"&enc={enc or ''}")
+        rsp = doGet(url=_url, headers=self.headers)
+        if not rsp:
+            return None
+        m = re.search(r'ktoken["\']?\s*[:=]\s*["\']([^"\']+)["\']', rsp)
+        if m:
+            return m.group(1)
+        m = re.search(r'"ktoken"\s*:\s*"([^"]+)"', rsp)
+        if m:
+            return m.group(1)
+        m = re.search(r'ktoken=([a-f0-9]+)', rsp)
+        if m:
+            return m.group(1)
         return None
 
     def _try_fetch_questions_via_api(self, params: dict):
@@ -649,6 +645,9 @@ class DealExam:
             form = work_form.parse_form(decoded, base_url=base_url)
             return (questions, hidden, form)
         except Exception as e:
+            if params.get("jobid"):
+                # 章节测验只在正常空页时回退，拒绝访问或断网不能被空页掩盖。
+                raise
             logger.error(f"获取作业题目失败: {e}")
             return None
 
@@ -1114,33 +1113,28 @@ class DealExam:
                 return (False, "作业提交校验未通过（账号或课程状态异常）")
             if str(data.get("status")) == "2":
                 return (False, "作业提交需要验证码，请在网页端完成验证后再试")
+        except (AntispiderException, LoginException):
+            raise
+        except RequestException as exc:
+            if getattr(exc.response, "status_code", None) in (401, 403, 429):
+                raise
+            logger.debug("提交校验接口不可用")
         except Exception as e:
-            logger.debug(f"提交前校验失败，按可提交处理: {e}")
+            logger.debug(f"提交校验接口不可用: {type(e).__name__}")
         return (True, "")
 
     def _post_submission(self, url: str, headers: dict, data) -> str:
-        """提交请求带一次网络重试。
-
-        只重试连接类异常（超时/断连/读响应失败——2026-11 日志里「章节第1页任务
-        数据解析失败: Max retries exceeded」同类）；反爬虫冷却由异常自带逻辑处理，
-        平台业务拒绝（JSON 里的 code-2 等）不重试。重复提交同一份表单是安全的：
-        平台按最后一次保存为准。
-        """
-        from core.exceptions import AntispiderException
-
-        last_error: Exception | None = None
-        for attempt in (1, 2):
-            try:
-                return doPost(url=url, headers=headers, data=data)
-            except AntispiderException:
+        """只重试连接超时或提交端点直接返回的 404。响应超时、跳转后 404 均无法证明未交卷。"""
+        try:
+            return doPost(url=url, headers=headers, data=data)
+        except requests.ConnectTimeout:
+            self.log.warning("提交前连接超时，2 秒后重试一次")
+        except RequestException as exc:
+            if getattr(exc.response, "status_code", None) != 404 or getattr(exc.response, "history", None):
                 raise
-            except Exception as exc:
-                last_error = exc
-                if attempt == 1:
-                    self.log.warning(f"  提交请求网络异常，稍后重试一次: {exc}")
-                    runtime.sleep(2.0)
-        assert last_error is not None
-        raise last_error
+            self.log.warning("提交地址返回 HTTP 404，2 秒后重试一次")
+        runtime.sleep(2.0)
+        return doPost(url=url, headers=headers, data=data)
 
     def _submit_answers(self, work_id: str, answered: list[dict], defaults: dict,
                         jobid: str, enc: str | None, ktoken: str | None,
@@ -1157,7 +1151,7 @@ class DealExam:
         if page_form and page_form.get("found") and page_form.get("controls"):
             submit_url, form_data = work_form.build_submission(
                 page_form, answered, fallback_qids=page_qids)
-            logger.debug(f"按页面表单提交: {submit_url}")
+            logger.debug("按页面表单提交")
         else:
             submit_url, form_data = self._legacy_submission(
                 work_id, answered, defaults, jobid, enc, hidden_fields)
@@ -1180,7 +1174,8 @@ class DealExam:
             ready, reason = self._check_submit_ready()
             if not ready:
                 self.log.error(f"  提交前校验未通过: {reason}")
-                self.submit_error = f"提交前校验未通过：{reason}"
+                self.submit_error = reason
+                self.stop_quizzes = True
                 return (0, len(answered))
             rsp = self._post_submission(url=submit_url, headers=_headers, data=form_data)
             if not rsp:
@@ -1189,7 +1184,8 @@ class DealExam:
                 return (0, len(answered))
             if 'antispider' in str(rsp).lower() or '<html' in str(rsp).lower():
                 self.log.error("  提交失败: 触发反爬虫验证页面")
-                self.submit_error = "触发反爬虫验证，请在网页端手动提交"
+                self.submit_error = "提交返回验证页面，请在学习通核对验证和提交状态"
+                self.stop_quizzes = True
                 return (0, len(answered))
             try:
                 result = json.loads(rsp)
@@ -1206,9 +1202,18 @@ class DealExam:
                 self.log.warning(f"  提交响应非JSON: {rsp[:100]}")
                 self.submit_error = "平台返回内容无法解析，可能是登录状态失效"
                 return (0, len(answered))
-        except Exception as e:
-            self.log.error(f"  提交异常: {e}")
-            self.submit_error = f"提交请求异常：{e}"
+        except (AntispiderException, LoginException):
+            raise
+        except Exception as exc:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+            reason = f"HTTP {code}" if code else type(exc).__name__
+            if isinstance(exc, requests.Timeout):
+                reason = "连接超时" if isinstance(exc, requests.ConnectTimeout) else "响应超时"
+            elif isinstance(exc, requests.ConnectionError):
+                reason = "网络连接中断"
+            self.submit_error = f"测验提交异常（{reason}），请在学习通核对提交状态"
+            self.stop_quizzes = True
+            self.log.error(self.submit_error)
             return (0, len(answered))
 
 

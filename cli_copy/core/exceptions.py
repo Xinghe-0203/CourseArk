@@ -86,3 +86,13 @@ class NetworkException(Exception):
 
     def __str__(self):
         return self.detail
+
+
+class QuizStopped(Exception):
+    """本轮测验无法继续。只携带可展示的原因，不包含原始请求。"""
+
+    def __init__(self, reason: str, name: str, retried: bool, remaining: int):
+        self.info = dict(reason=reason, name=name, retried=retried, remaining=remaining)
+        detail = reason + ("（已重试一次）" if retried else "")
+        super().__init__(f"{detail}。测验「{name}」未完成，后续 {remaining} 个测验未开始"
+                         if remaining else f"{detail}。测验「{name}」未完成")

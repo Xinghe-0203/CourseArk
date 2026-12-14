@@ -172,6 +172,35 @@ def test_specific_failure_only_replaces_the_generic_text():
     assert work_progress.specific_failure("", units) == ""
 
 
+def test_quiz_retry_is_visible_and_failure_keeps_progress(app_client):
+    from core.exceptions import QuizStopped
+
+    _, created = _run(app_client)
+    task_id = created["task_ids"][0]
+    _mark(app_client, task_id, "running")
+    _feed(task_id, "work_plan", "范围", {"units": [
+        {"id": "v", "kind": "video", "name": "视频"},
+        {"id": "q1", "kind": "work", "name": "测验一"},
+        {"id": "q2", "kind": "work", "name": "测验二"}], "sealed": True})
+    _feed(task_id, "work_result", "完成", {"id": "v", "status": "succeeded"})
+    _feed(task_id, "work_started", "开始", {"id": "q1", "status": "running"})
+    _feed(task_id, "quiz_retry", "读取测验题目失败，HTTP 403。预计 12:01:03 自动重试一次",
+          {"name": "测验一"}, level="warning", stage="work")
+    detail = app_client.get(f"/api/tasks/{task_id}").json()
+    assert "HTTP 403" in detail["live"]["activity"] and "12:01:03" in detail["live"]["activity"]
+    failure = QuizStopped("读取测验题目失败，HTTP 403，平台拒绝访问", "测验一", True, 1)
+    _feed(task_id, "work_result", failure.info["reason"],
+          {"id": "q1", "status": "blocked", "detail": failure.info["reason"]})
+    _feed(task_id, "task_failed", str(failure), {"stats": {"quiz_failure": failure.info}},
+          level="error", stage="finish")
+    for task in (app_client.get("/api/tasks").json()["items"][0],
+                 app_client.get(f"/api/tasks/{task_id}").json()):
+        assert task["status"] == "failed" and task["error"] == str(failure)
+        assert task["stats"]["quiz_failure"] == failure.info
+        assert task["progress"]["completed"] == 1 and task["progress"]["blocked"] == 1
+        assert task["issues"]["count"] == 2
+
+
 def test_task_failure_reason_names_the_unfinished_units(app_client):
     _, created = _run(app_client, username="13800003333")
     task_id = created["task_ids"][0]

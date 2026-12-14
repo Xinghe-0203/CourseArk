@@ -223,6 +223,13 @@ export interface TaskEvent {
   narrative?: { title: string; detail: string; kind: string; progress?: number | null };
 }
 
+export interface QuizFailure {
+  name: string;
+  reason: string;
+  retried: boolean;
+  remaining: number;
+}
+
 export interface Task {
   id: string;
   run_id?: string | null;
@@ -238,7 +245,7 @@ export interface Task {
   stage: string;
   pid?: number | null;
   params: Record<string, unknown>;
-  stats: Record<string, unknown>;
+  stats: Record<string, unknown> & { quiz_failure?: QuizFailure };
   progress: Progress;
   error: string;
   created_at: number;

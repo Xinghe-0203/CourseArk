@@ -16,6 +16,8 @@ import os
 import random
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import requests
 from core import runtime
@@ -23,7 +25,7 @@ from core.runtime import logger
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from core.exceptions import AntispiderException, RequestException
+from core.exceptions import AntispiderException, LoginException, RequestException
 from core.paths import get_user_data_path
 
 # User-Agent 池 — 现代浏览器，轮换使用降低被识别风险
@@ -53,6 +55,18 @@ ANTISPIDER_COOLDOWN_JITTER = 60  # 冷却抖动范围
 # 实测（Photoshop 121 章的课程）：每次冷却结束的第一次请求必然再被 202，
 # 4 页的章节能空转 49 分钟——平台要的是人工验证，不是等时间。
 ANTISPIDER_GIVE_UP_AFTER = 3
+
+# 由上层按一次完整的读取操作控制重试，不能在 HTTP 层再叠加重试/冷却。
+_single_attempt = ContextVar('single_attempt', default=False)
+
+
+@contextmanager
+def single_attempt_reads():
+    token = _single_attempt.set(True)
+    try:
+        yield
+    finally:
+        _single_attempt.reset(token)
 
 # 反爬冷却的跨进程共享文件（相对用户数据目录）。
 # 这一点是「CLI 能跑通、WebUI 跑不通」的分水岭：
@@ -194,7 +208,11 @@ class RequestClient:
             with self._lock:
                 now = time.time()
                 until = self._shared_until()
+                if _single_attempt.get() and self.needs_manual_verification:
+                    raise AntispiderException(detail="需要人工验证")
                 if now < until:
+                    if _single_attempt.get():
+                        raise AntispiderException(detail="平台冷却仍在进行，请稍后再试")
                     remaining = until - now
                     extra = random.uniform(1, 10)
                     wait = remaining + extra
@@ -364,10 +382,20 @@ class RequestClient:
             text = response.text[:500] if response.text else ""
             if 'passport.chaoxing.com' in text or 'login' in text.lower():
                 logger.error("Cookie可能已过期，403响应含登录页面特征")
+                if _single_attempt.get():
+                    raise AntispiderException(url=url, detail="HTTP 403，平台返回登录页")
+            if _single_attempt.get() and any(k in text.lower() for k in ('captcha', 'antispider', '人机验证', '验证码')):
+                raise AntispiderException(url=url, detail="HTTP 403，平台要求人工验证")
             raise AntispiderException(url=url, detail="状态码403，被拒绝访问")
 
         if response.status_code == 200:
             text = response.text
+            if _single_attempt.get() and (
+                str(getattr(response, "url", "")).startswith(("https://passport.chaoxing.com/",
+                                                              "http://passport.chaoxing.com/"))
+                or ('type="password"' in text[:16000].lower() and '登录' in text[:16000])
+            ):
+                raise LoginException("平台返回登录页")
             try:
                 self._check_antispider(text, url)
             except AntispiderException:
@@ -402,9 +430,18 @@ class RequestClient:
             headers = self._inject_ua(headers)
             logger.debug(f"GET {url}")
             with self._session_lock:
-                response = self._session.get(url=url, headers=headers, timeout=self._glo_timeout)
+                if _single_attempt.get():
+                    adapter = self._session.get_adapter(url)
+                    saved = adapter.max_retries
+                    try:
+                        adapter.max_retries = Retry(total=0, read=False, redirect=0)
+                        response = self._session.get(url=url, headers=headers, timeout=self._glo_timeout)
+                    finally:
+                        adapter.max_retries = saved
+                else:
+                    response = self._session.get(url=url, headers=headers, timeout=self._glo_timeout)
             return self._handle_response(response, url, if_full_back)
-        except (AntispiderException, RequestException):
+        except (AntispiderException, LoginException, RequestException):
             raise
         except Exception as e:
             logger.error(f"GET {url} 失败: {e}")

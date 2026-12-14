@@ -126,6 +126,7 @@ class Course:
     def get_chapter(self):
         """获取课程章节列表"""
         self.chapter_list.clear()
+        self._child_chapter_list.clear()
         html_text = doGet(
             url=f"https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse?courseid={self.course_id}&clazzid={self.class_id}&cpi={self.cpi}&ut=s&t={int(time.time())}",
             headers=self.headers

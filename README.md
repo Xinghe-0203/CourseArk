@@ -3,10 +3,10 @@
 <p align="center">在本机管理多个学习通账号，查看课程进度、安排任务，追踪每一个未完成项。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.0/CourseArk-3.0.0-Setup.exe">下载 Windows 安装版</a></strong>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.0/CourseArk-3.0.0-Portable.exe">下载便携版</a>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.0/SHA256SUMS.txt">SHA-256 校验值</a>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/tag/v3.0.0">v3.0.0 发布说明</a>
+  <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.1/CourseArk-3.0.1-Setup.exe">下载 Windows 安装版</a></strong>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.1/CourseArk-3.0.1-Portable.exe">下载便携版</a>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.1/SHA256SUMS.txt">SHA-256 校验值</a>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/tag/v3.0.1">v3.0.1 发布说明</a>
   · <a href="docs/CHANGELOG.md">更新日志</a>
 </p>
 
@@ -40,6 +40,21 @@ Windows x64 用户可以直接安装，也可以下载便携版运行。两个�
 ![任务详情抽屉，列出未完成原因和各任务点的状态](docs/screenshots/task-drawer-units.png)
 
 </details>
+
+## 视频结束后，章节测验如何继续？
+
+从 v3.0.1 起，视频阶段结束后，课舟会重新读取当前课程和班级的章节目录，逐章核对原计划中的测验。平台已确认完成的测验会自动跳过。
+
+| 任务提示 | 接下来会怎样 |
+| --- | --- |
+| 等待重试测验 | 任务动态显示原因和预计重试时间。读取超时或短暂断网时，通常等待 2 秒再试一次。 |
+| HTTP 403，平台拒绝访问 | 若允许重试，同一任务的整批测验最多等待一次平台冷却，通常为 120–180 秒。再次被拒绝就停止，保留已完成的进度。 |
+| 登录失效或需要安全验证 | 任务停止。登录失效时在「账号」重新验证登录，安全验证请本人在学习通完成。 |
+| 提交响应超时 | 课舟不会因这次超时自动重交。请先在学习通核对提交状态，再决定是否重新执行。 |
+
+打开「任务 → 需处理」查看中断原因。下图中，第一章测验重试后仍被拒绝，后面 18 个测验尚未开始。点击「查看日志」可以核对重试经过。
+
+![章节测验中断提示，显示 HTTP 403、自动重试次数、未开始的测验数和保留的进度](docs/screenshots/quiz-detail.png)
 
 以上截图来自隔离环境中的界面测试。账号、课程和统计数字均为演示数据。
 
@@ -123,6 +138,7 @@ python tools/ui_check.py --serve --port 8899
 ```powershell
 npm --prefix frontend ci
 npm --prefix desktop ci
+npm --prefix desktop exec -- install-electron
 npm --prefix desktop test
 $env:AUTOCXWEBUI_BUILD_PYTHON = py -3.13 -c "import sys; print(sys.executable)"
 npm --prefix desktop run dist:win
@@ -131,6 +147,8 @@ npm --prefix desktop run smoke:packaged
 ```
 
 构建产物位于 `desktop/dist/`。开发时可使用 `npm --prefix desktop run dev`，默认优先使用项目的 `.venv`，也可通过 `AUTOCXWEBUI_PYTHON` 指定解释器。运行打包测试前，请确保当前终端没有设置 `ELECTRON_RUN_AS_NODE`。
+
+推送与桌面版本号匹配的标签（如 `v3.0.1`）会触发 [Windows 发布工作流](.github/workflows/release-desktop.yml)。GitHub Actions 运行前端、后端和桌面端测试，验证打包后的应用和便携版能正常启动、退出，再将安装版、便携版和 `SHA256SUMS.txt` 上传到 GitHub Releases。发布说明取自[更新日志](docs/CHANGELOG.md)中对应版本的条目。
 
 </details>
 

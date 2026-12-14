@@ -386,7 +386,7 @@ def main() -> int:
     ui = TaskStatsUI(sink)
 
     from loguru import logger
-    from core.exceptions import AntispiderException, LoginException, NetworkException
+    from core.exceptions import AntispiderException, LoginException, NetworkException, QuizStopped
 
     sink.emit("worker_started",
               f"Worker 启动 | 功能: {FEATURE_LABELS.get(task['feature'], task['feature'])}",
@@ -394,7 +394,8 @@ def main() -> int:
 
     def _sigterm(_signum, _frame):
         runtime.emit("stop_requested", "收到系统终止信号", stage="control")
-        raise TaskAborted("收到终止信号")
+        # 与手动停止走同一条路径，避免被网络读取阶段的异常处理当成失败并重试。
+        raise runtime.StopRequested("收到终止信号")
 
     try:
         signal.signal(signal.SIGTERM, _sigterm)
@@ -434,6 +435,10 @@ def main() -> int:
         sink.emit("task_stopped", f"任务中止: {exc}", level="warning", stage="finish",
                   payload={"stats": dict(ui.stats)})
         return 3
+    except QuizStopped as exc:
+        sink.emit("task_failed", str(exc), level="error", stage="finish",
+                  payload={"stats": {**ui.stats, "quiz_failure": exc.info}})
+        return 1
     except AntispiderException as exc:
         sink.emit("task_failed", f"触发反爬虫验证: {exc}", level="error", stage="finish",
                   payload={"stats": dict(ui.stats)})
