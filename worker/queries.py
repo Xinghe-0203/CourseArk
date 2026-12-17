@@ -60,12 +60,40 @@ def sync_courses(user, job, sink):
          "if_open": bool(course.if_open), "progress_available": False}
         for course in user.course_list
     ]
-    total = len(courses)
+    # 缓存只由服务端为自动同步构造，必须连同班级、选课标识一起匹配。
+    reusable = {tuple(key) for key in job.get("recent_courses", [])}
+    pending = []
+    for index, item in enumerate(courses):
+        if not item["if_open"]:
+            continue
+        if (item["course_id"], item["class_id"], item["cpi"]) in reusable:
+            item["progress_reused"] = True
+        else:
+            pending.append(index)
+    total = len(pending)
+    sink.emit("sync_roster", "课程名单已就绪", stage="course",
+              payload={"courses": [c.copy() for c in courses], "display_name": user.name})
     errors = []
     consecutive = 0
-    for index, (course, item) in enumerate(zip(user.course_list, courses), 1):
+    if not user.name and hasattr(user, "read_nickname"):
+        try:
+            user.read_nickname()
+        except runtime.StopRequested:
+            raise
+        except AntispiderException as exc:
+            # 个人页触发平台限制时同样停止追加请求。
+            errors.append({"error": humanize_error(exc)[:240]})
+            pending = []
+        except Exception:
+            # 昵称缺失不能使已取得的课程名单失效。
+            pass
+        if user.name:
+            sink.emit("sync_identity", "已获取平台昵称", stage="course",
+                      payload={"display_name": user.name})
+    for done_count, index in enumerate(pending, 1):
         runtime.checkpoint()
-        progress = {"done": index, "total": total, "course": item["name"]}
+        course, item = user.course_list[index], courses[index]
+        progress = {"done": done_count, "total": total, "index": index, "course": item["name"]}
         try:
             done, count = course.get_mission_progress()
             if not 0 <= done <= count:
@@ -73,6 +101,8 @@ def sync_courses(user, job, sink):
             item.update(mission_fn=done, mission_all=count, progress_available=True)
             progress.update(mission_fn=done, mission_all=count)
             consecutive = 0
+        except runtime.StopRequested:
+            raise
         except Exception as exc:
             consecutive += 1
             reason = humanize_error(exc)[:240]
@@ -83,11 +113,10 @@ def sync_courses(user, job, sink):
             if isinstance(exc, (AntispiderException, LoginException)) or consecutive >= 5:
                 break
         else:
-            sink.emit("sync_progress", f"任务点进度 {index}/{total}，{done}/{count}",
+            sink.emit("sync_progress", f"任务点进度 {done_count}/{total}，{done}/{count}",
                       stage="course", payload=progress)
-        if index < total:
-            runtime.sleep(0.25)
-    missing = sum(not c["progress_available"] for c in courses)
+        # 平台 HTTP 客户端统一控制间隔和冷却，不再额外叠加固定延时。
+    missing = sum(1 for c in courses if c["if_open"] and not c.get("progress_reused") and not c["progress_available"])
     return {"courses": courses, "display_name": user.name, "uid": user.uid,
             "course_errors": errors[:20], "progress_missing": missing}
 
@@ -102,7 +131,10 @@ def run_query(profile: str, job: dict) -> int:
     with execution_scope(job_options(job, profile), sink=sink):
         common.setup_common_logging(sink, level=job.get("advanced", {}).get("log_level", "INFO"))
         try:
-            user = login(job, sink, load_courses=profile != "session")
+            if profile == "sync" and "verified_session" in job:
+                user = login(job, sink, load_courses=True, verified_session=job["verified_session"])
+            else:
+                user = login(job, sink, load_courses=profile != "session")
             payload = _QUERIES[profile](user, job, sink)
             sink.emit(f"{profile}_result", f"{label}完成", stage=profile, payload=payload)
             return 0

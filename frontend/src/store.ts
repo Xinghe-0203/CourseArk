@@ -82,6 +82,7 @@ export async function refresh(): Promise<void> {
     state.overview = overview;
     state.online = true;
     state.revision += 1;
+    if (accounts.items.some((account) => account.session?.fetching)) scheduleRefresh(1000);
   } catch {
     if (current === generation) state.online = false;
   }
@@ -345,7 +346,7 @@ function scheduleRefresh(delay = 500) {
 function handleServerEvent(event: ServerEvent) {
   state.eventRevision += 1;
   notifyFinished(event);
-  if (event.event === "sync_completed" || event.event === "sync_failed") {
+  if (["sync_roster_ready", "sync_profile_ready", "sync_completed", "sync_failed"].includes(event.event)) {
     void refresh();
     return;
   }
@@ -395,6 +396,7 @@ export function teardown(): void {
   document.removeEventListener("visibilitychange", visibility);
   if (heartbeat) clearInterval(heartbeat);
   if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = undefined;
 }
 
 /** 页面数据：挂载时取一次；全局刷新（含 SSE 合并与心跳）后重新对账。 */

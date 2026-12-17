@@ -23,6 +23,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
@@ -210,12 +211,16 @@ def create_app() -> FastAPI:
         cancel = threading.Event()
         app.state.cancel_startup = cancel
         manager.start()
-        thread = None
+        app.state.auto_sync_lock = threading.Lock()
+        app.state.auto_sync_thread = None
         try:
-            thread = _start_auto_sync(cancel)
+            app.state.auto_sync_thread = _start_auto_sync(cancel)
+            app.state.auto_sync_at = time.monotonic() if app.state.auto_sync_thread else 0
             yield
         finally:
-            cancel.set()
+            with app.state.auto_sync_lock:
+                cancel.set()
+                thread = app.state.auto_sync_thread
             manager.request_shutdown()
             sync_service.shutdown()
             if thread is not None:
@@ -263,28 +268,58 @@ def _auto_sync_enabled() -> bool:
     return bool(value)
 
 
+def _sync_after_login(account, session):
+    """会话已落盘，复用这次验证结果取课程。同步失败不影响已成功的登录。"""
+    key = account["id"]
+    try:
+        sync_service.sync_account(db, hub, key, verified=(account, session))
+    except KeyError:
+        return  # 登录完成后该账号已被删除。
+    except RuntimeError:
+        message = "登录已成功，但未能启动课程同步，请手动同步课程"
+        with accounts.current_credentials(account) as current:
+            if current:
+                accounts.mark_sync(key, False, error=message)
+                sync_service.report_failure(db, hub, key, message)
+
+
+def fetch_session(account_id, *, blocking=False):
+    account = accounts.get_account(account_id)
+    if not account:
+        raise KeyError("账号不存在")
+    auto = not _auto_sync_disabled() and account.get("enabled", True)
+    result = sessions.fetch(account_id, blocking=blocking, on_verified=_sync_after_login if auto else None)
+    return {**result, "auto_sync": auto}
+
+
 def _auto_sync_accounts(cancel=None):
-    """启动时只串行同步已启用、已登录且空闲的账号。"""
+    """打开应用时同步已启用账号。每个账号有独立进程，最多同时启动两个。"""
+    cancel = cancel if cancel is not None else threading.Event()
     try:
         profiles = accounts.list_accounts()
     except Exception as exc:
         _logger.warning("启动自动同步无法读取账号列表。%s", redact(str(exc)))
         return
-    for account in profiles:
-        if cancel is not None and cancel.is_set():
+
+    def run(key):
+        if cancel.is_set():
             return
-        key = str(account.get("id") or "")
-        if not key or not account.get("enabled", True) or account.get("login_state") != "ok":
-            continue
         try:
-            if not sync_service.is_syncing(key):
+            if not sync_service.is_syncing(key) and not sessions.is_fetching(key):
                 sync_service.sync_account(db, hub, key, blocking=True, cancel=cancel)
         except Exception as exc:
-            if cancel is not None and cancel.is_set():
+            if cancel.is_set():
                 return
             message = redact(f"启动自动同步失败：{exc}")
-            _logger.warning("账号 %s %s", key, message)
-            db.add_event("0", key, "sync_failed", message, level="error", stage="sync")
+            _logger.warning("启动自动同步失败。%s", message)
+            sync_service.report_failure(db, hub, key, message)
+
+    ids = [account["id"] for account in profiles
+           if account.get("id") and account.get("enabled", True) and account.get("has_password")]
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="courseark-startup") as pool:
+        for _ in pool.map(run, ids):
+            if cancel.is_set():
+                break
 
 
 def _start_auto_sync(cancel=None):
@@ -294,6 +329,24 @@ def _start_auto_sync(cancel=None):
                               name="courseark-auto-sync", daemon=True)
     thread.start()
     return thread
+
+
+def sync_on_open(app: FastAPI) -> bool:
+    """浏览器重开或桌面应用再次启动时刷新。合并启动时的首次加载和连续打开。"""
+    state = app.state
+    if not hasattr(state, "auto_sync_lock"):
+        return False
+    with state.auto_sync_lock:
+        if state.cancel_startup.is_set():
+            return False
+        running = state.auto_sync_thread
+        if running is not None and (running.is_alive() or time.monotonic() - state.auto_sync_at < 10):
+            return False
+        state.auto_sync_thread = _start_auto_sync(state.cancel_startup)
+        if state.auto_sync_thread:
+            state.auto_sync_at = time.monotonic()
+            return True
+        return False
 
 
 def _register_routes(app: FastAPI):
@@ -414,6 +467,11 @@ def _task_view(row: dict, precomputed: dict = None, batch: dict = None) -> dict:
         unfinished = _unfinished_units(row["id"])
     work = stats.get("work") if isinstance(stats, dict) else {}
     work = work if isinstance(work, dict) else {}
+    # 大型计划的事件载荷会被裁剪。已封口的工作单元快照仍保留完整范围。
+    units = work.get("units")
+    if unfinished is None and work.get("sealed") and isinstance(units, dict) and units:
+        unfinished = sum(1 for unit in units.values()
+                         if isinstance(unit, dict) and unit.get("status") != "succeeded")
     error = redact(row.get("error", "") or "")
     # 已结束的任务：把没做完的任务点数与原因摘要直接带在列表里，
     # 不必点进详情才知道「为什么失败、还剩什么」
@@ -471,11 +529,9 @@ def _unit_timeline(task_id: str, limit: int = 500) -> list:
 
     stats.work.units 只有最终状态、没有时间与顺序；这里从事件流恢复一次执行过程。
     """
-    rows = db.list_events(task_id, limit=limit, latest=True)
+    rows = db.list_events(task_id, event=UNIT_TIMELINE_EVENTS, limit=limit, latest=True)
     items = []
     for row in rows:
-        if row.get("event") not in UNIT_TIMELINE_EVENTS:
-            continue
         payload = redact_data(_json(row.get("payload_json")))
         if not isinstance(payload, dict) or not payload.get("id"):
             continue

@@ -51,10 +51,7 @@ const activeSection = computed(
   () => sections.find((item) => item.key === section.value) || sections[0]!,
 );
 
-const secretConfigured = computed(() =>
-  Boolean((state.settings as unknown as { secrets?: { llm_api_key_configured?: boolean } }).secrets
-    ?.llm_api_key_configured),
-);
+const secretConfigured = computed(() => Boolean(state.settings.secrets?.llm_api_key_configured));
 
 async function resetDraft() {
   try {
@@ -111,7 +108,7 @@ async function save() {
   const result = await saveSettings(patch);
   saving.value = false;
   if (result.ok) {
-    await resetDraft();
+    draft.value = clone(state.settings) as Record<string, unknown>;
   } else if (result.error?.field) {
     fieldError.value = { path: result.error.field, message: result.error.message };
   }

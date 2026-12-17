@@ -113,7 +113,14 @@ async function shutdown() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => windows?.focus());
+  app.on("second-instance", () => {
+    windows?.focus();
+    if (backend?.baseUrl && !quitting) {
+      fetch(new URL("/api/accounts/sync-on-open", backend.baseUrl), {
+        method: "POST", signal: AbortSignal.timeout(5000), redirect: "error",
+      }).catch(() => { /* 服务正在启动或关闭时，由下次打开接管 */ });
+    }
+  });
   app.whenReady().then(() => {
     if (quitting) return;
     windows = createWindowManager({

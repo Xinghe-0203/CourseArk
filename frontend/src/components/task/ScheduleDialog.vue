@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import { scheduleError } from "../../taskOptions";
 import { api } from "../../api";
 import { describeError } from "../../api";
 import { refresh } from "../../store";
@@ -18,16 +19,9 @@ const error = ref("");
 async function save(clear = false) {
   if (saving.value) return;
   const notBefore = clear ? 0 : fromLocalInput(value.value);
-  if (!clear && !notBefore) {
-    error.value = "请选择一个将来的时间";
-    return;
-  }
-  if (!clear && notBefore < Date.now() / 1000 + 30) {
-    error.value = "定时开始时间需要比现在至少晚 30 秒";
-    return;
-  }
+  error.value = clear ? "" : scheduleError(notBefore);
+  if (error.value) return;
   saving.value = true;
-  error.value = "";
   try {
     const task = await api.tasks.schedule(props.task.id, clear ? null : notBefore);
     toast.success(clear ? "已取消定时，按排队顺序执行" : `已设置 ${date(task.not_before)} 自动开始`);

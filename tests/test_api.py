@@ -367,12 +367,30 @@ def test_settings_api_masks_secrets_and_keeps_them(app_client):
     assert response.status_code == 200
 
     data = app_client.get("/api/settings").json()
+    assert "sk-live-secret" not in response.text
+    assert response.json() == {**data, "adjustments": []}
     assert data["llm"]["api_key"] == ""
     assert data["secrets"]["llm_api_key_configured"] is True
 
     # 前端只读回显提交空值时不得清空密钥
     app_client.patch("/api/settings", json={"llm": {"api_key": "", "model": "deepseek-chat"}})
     assert settings.resolve("llm.api_key") == "sk-live-secret"
+
+
+def test_settings_writes_return_the_same_public_fields_as_reads(app_client):
+    secret = "test-private-key"
+    imported = app_client.post("/api/settings/import", json={
+        "content": '{"llm":{"api_key":"test-private-key","model":"demo"}}',
+    })
+    assert imported.status_code == 200 and secret not in imported.text
+    assert imported.json() == app_client.get("/api/settings").json()
+    assert imported.json()["secrets"]["llm_api_key_configured"]
+    updated = app_client.patch("/api/settings", json={"scheduler": {"max_active_workers": 99}})
+    assert secret not in updated.text
+    assert updated.json()["adjustments"][0]["applied"] == 20
+    assert updated.json()["llm"]["api_key"] == "" and settings.resolve("llm.api_key") == secret
+    cleared = app_client.patch("/api/settings", json={"llm": {"api_key": None}})
+    assert cleared.json()["secrets"]["llm_api_key_configured"] is False
 
 
 def test_settings_api_clamps_values(app_client):

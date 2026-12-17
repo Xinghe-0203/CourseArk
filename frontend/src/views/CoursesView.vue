@@ -15,14 +15,16 @@ import {
 import { api, describeError } from "../api";
 import { act, navigate, openCreate, openTaskDetail, state, useLiveRefresh } from "../store";
 import { toast } from "../services/toast";
-import { missionNumbers, missionTotals } from "../mission";
-import { featureLabel, features, loginState, shortStamp } from "../format";
+import { missionState, missionTotals } from "../mission";
+import { courseRows } from "../course";
+import { accountTitle, loginNotice, syncText, verifyAndSyncAccount } from "../services/accountSync";
+import { featureLabel, loginState, shortStamp } from "../format";
 import { desktopBridge } from "../desktop";
 import Callout from "../components/ui/Callout.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import ProgressBar from "../components/ui/ProgressBar.vue";
 import StatusPill from "../components/ui/StatusPill.vue";
-import type { AccountWorkspace, Course, Task } from "../types";
+import type { AccountWorkspace } from "../types";
 
 const workspaces = ref<AccountWorkspace[]>([]);
 const loading = ref(true);
@@ -31,9 +33,12 @@ const selectedId = ref("");
 const openBusy = ref("");
 const verifyBusy = ref("");
 
+let loadVersion = 0;
 async function load() {
+  const version = ++loadVersion;
   try {
     const data = await api.workspace();
+    if (version !== loadVersion) return;
     workspaces.value = data.items;
     loadError.value = "";
     if (!data.items.some((item) => item.account.id === selectedId.value)) {
@@ -44,9 +49,9 @@ async function load() {
       selectedId.value = preferred?.account.id || "";
     }
   } catch (error) {
-    loadError.value = describeError(error);
+    if (version === loadVersion) loadError.value = describeError(error);
   } finally {
-    loading.value = false;
+    if (version === loadVersion) loading.value = false;
   }
 }
 
@@ -72,26 +77,16 @@ const sessionText = computed(() => {
   return "没有登录缓存";
 });
 
-function latestTask(course: Course, feature: string): Task | undefined {
-  if (!selected.value) return undefined;
-  const same = (task: Task) =>
-    task.course_id === course.course_id && task.class_id === course.class_id;
-  return (
-    selected.value.tasks.find((task) => same(task) && task.feature === feature) ||
-    selected.value.recent.find((task) => same(task) && task.feature === feature)
-  );
-}
-
-function featureKeys(course: Course) {
-  return Object.keys(features).map((key) => ({ key, task: latestTask(course, key) }));
-}
-
-function courseTasks(course: Course): Task[] {
-  if (!selected.value) return [];
-  const same = (task: Task) =>
-    task.course_id === course.course_id && task.class_id === course.class_id;
-  return [...selected.value.tasks.filter(same), ...selected.value.recent.filter(same)];
-}
+const rows = computed(() => {
+  const workspace = selected.value;
+  if (!workspace) return [];
+  return courseRows(workspace).map((row) => ({
+    ...row,
+    mission: missionState(row.course, row.course.progress_pending ?? workspace.account.syncing),
+  }));
+});
+const verifying = computed(() => Boolean(selected.value?.account.session?.fetching || verifyBusy.value));
+const syncing = computed(() => Boolean(selected.value?.account.syncing || state.busy.has("sync-" + selectedId.value)));
 
 async function verifyLogin() {
   if (!selected.value) return;
@@ -100,8 +95,7 @@ async function verifyLogin() {
   await act(
     "verify-" + id,
     () => api.accounts.session(id),
-    (result: { started: boolean; reason: string }) =>
-      result.started ? "已开始验证登录，几秒后状态会更新" : result.reason || "验证登录没有开始",
+    loginNotice,
   );
   verifyBusy.value = "";
 }
@@ -155,12 +149,16 @@ async function openVerifyWindow() {
 }
 
 async function verifyAndSync() {
-  await verifyLogin();
-  await syncCourses();
-}
-
-function mission(course: Course) {
-  return missionNumbers(course);
+  if (!selected.value || verifying.value || syncing.value) return;
+  const id = selected.value.account.id;
+  verifyBusy.value = id;
+  try {
+    await act("sync-" + id, () => verifyAndSyncAccount(id), (result) =>
+      result.auto_sync ? loginNotice(result) : "登录验证通过，已开始同步课程",
+    );
+  } finally {
+    verifyBusy.value = "";
+  }
 }
 </script>
 
@@ -213,15 +211,15 @@ function mission(course: Course) {
           />
           <div class="rail-main">
             <div class="rail-name">
-              {{ item.account.label || item.account.username_masked || item.account.username }}
+              {{ accountTitle(item.account) }}
               <span v-if="!item.account.enabled" class="pill tone-muted">停用</span>
             </div>
             <div class="rail-sub">
               {{ item.courses.length }} 门课程
-              <template v-if="item.counts.active || item.counts.pending">
-                · {{ item.counts.active + item.counts.pending }} 个任务
+              <template v-if="item.counts.active || item.counts.pending || item.counts.paused">
+                · {{ item.counts.active + item.counts.pending + item.counts.paused }} 个任务
               </template>
-              <template v-if="item.account.syncing">· 同步中</template>
+              <template v-if="item.account.syncing">· {{ syncText(item.account) }}</template>
             </div>
           </div>
         </button>
@@ -232,7 +230,7 @@ function mission(course: Course) {
         <div class="card">
           <div class="card-head" style="gap: 12px; flex-wrap: wrap">
             <GraduationCap :size="16" />
-            <h2>{{ selected.account.label || selected.account.display_name || "账号" }}</h2>
+            <h2>{{ accountTitle(selected.account) }}</h2>
             <StatusPill
               :tone="loginState(selected.account).tone"
               :label="loginState(selected.account).text"
@@ -240,12 +238,12 @@ function mission(course: Course) {
             <span class="small muted">{{ selected.account.username_masked }}</span>
             <span class="divider vertical" />
             <span class="small muted">
-              {{ selected.courses.length }} 门课程 · 任务点 {{ totals.fn }}/{{ totals.all || "—" }}
+              {{ selected.courses.length }} 门课程 · 开放课程任务点 {{ totals.fn }}/{{ totals.all || "—" }}
             </span>
             <div class="right row wrap course-actions">
               <button
                 class="btn sm secondary"
-                :disabled="Boolean(verifyBusy) || Boolean(selected.account.session?.fetching)"
+                :disabled="verifying || syncing"
                 @click="verifyLogin"
               >
                 <Loader2
@@ -255,7 +253,7 @@ function mission(course: Course) {
                 />
                 <LogIn v-else :size="13" />验证登录
               </button>
-              <button class="btn sm secondary" :disabled="selected.account.syncing" @click="syncCourses">
+              <button class="btn sm secondary" :disabled="verifying || syncing" @click="syncCourses">
                 <RefreshCw :size="13" :class="{ spin: selected.account.syncing }" />同步课程
               </button>
               <button class="btn sm ghost" :disabled="openBusy === selected.account.id" @click="openChaoxing">
@@ -273,14 +271,18 @@ function mission(course: Course) {
           <div class="card-body small" style="padding-top: 10px; padding-bottom: 10px">
             <div class="row wrap" style="gap: 12px">
               <span class="muted">上次同步：{{ shortStamp(selected.account.last_sync_at) }}</span>
+              <span v-if="selected.account.display_name && selected.account.display_name !== accountTitle(selected.account)" class="muted">
+                平台昵称：{{ selected.account.display_name }}
+              </span>
               <span v-if="sessionText" class="muted">· {{ sessionText }}</span>
-              <span v-if="selected.account.last_sync_status === 'failed'" class="error-ink">
+              <span v-if="selected.account.syncing" class="small" role="status">{{ syncText(selected.account) }}</span>
+              <span v-else-if="selected.account.last_sync_status === 'failed'" class="error-ink">
                 上次同步失败，{{ selected.account.last_sync_error || selected.account.last_error || "原因未知" }}
               </span>
               <span v-else-if="selected.account.last_sync_status === 'partial'" class="warning-ink">
                 {{ selected.account.last_sync_error || "部分课程进度未更新" }}
               </span>
-              <span class="muted">任务点数来自平台，点「同步课程」刷新。</span>
+              <span class="muted">点「同步课程」可重新查询全部开放课程。</span>
             </div>
           </div>
         </div>
@@ -291,19 +293,21 @@ function mission(course: Course) {
             登录失败时任务会在开始时停下；请核对密码后点「验证登录」。
           </span>
           <template #actions>
-            <button class="btn sm primary" @click="verifyLogin">重新验证登录</button>
+            <button class="btn sm primary" :disabled="verifying || syncing" @click="verifyLogin">重新验证登录</button>
             <button class="btn sm secondary" @click="navigate('accounts')">管理账号</button>
           </template>
         </Callout>
 
         <div v-if="!selected.courses.length" class="card">
           <EmptyState
-            title="这个账号还没有课程"
-            hint="先点「验证登录」确认账号能登录，再点「同步课程」把课程列表拉下来。"
+            :title="selected.account.syncing || selected.account.session?.fetching ? '正在读取账号与课程…' : '这个账号还没有课程'"
+            hint="验证登录后会自动读取课程。已有登录记录时，也可以直接同步课程。"
           >
             <template #icon><CloudDownload :size="20" /></template>
-            <button class="btn primary" @click="verifyAndSync">验证并同步</button>
-            <button class="btn secondary" @click="syncCourses">只同步课程</button>
+            <button class="btn primary" :disabled="verifying || syncing" @click="verifyAndSync">
+              {{ verifyBusy === selected.account.id ? "正在验证登录…" : "验证并同步" }}
+            </button>
+            <button class="btn secondary" :disabled="verifying || syncing" @click="syncCourses">只同步课程</button>
           </EmptyState>
         </div>
 
@@ -324,7 +328,7 @@ function mission(course: Course) {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="course in selected.courses" :key="course.course_id + ':' + course.class_id">
+                <tr v-for="{ course, mission, entries, hidden } in rows" :key="course.course_id + ':' + course.class_id">
                   <td>
                     <span class="cell-main">{{ course.name }}</span>
                     <span class="cell-sub">
@@ -332,46 +336,48 @@ function mission(course: Course) {
                     </span>
                   </td>
                   <td>
-                    <div class="row between small muted">
-                      <span class="num">{{ mission(course).fn }} / {{ mission(course).all || "—" }}</span>
-                      <span>{{ mission(course).percent }}%</span>
-                    </div>
-                    <ProgressBar
-                      :percent="mission(course).percent"
-                      :tone="mission(course).pending ? 'warning' : mission(course).all ? 'success' : 'muted'"
-                      thin
-                      style="margin-top: 4px"
-                    />
-                    <span v-if="course.progress_stale" class="cell-sub warning-ink">
-                      {{ course.synced_at ? "沿用上次进度" : "本次未获取进度" }}
-                    </span>
-                    <span v-else class="cell-sub">
-                      {{ mission(course).all ? `待完成 ${mission(course).pending} 项` : "还没有同步到任务点" }}
+                    <template v-if="course.mission_all > 0">
+                      <div class="row between small muted">
+                        <span class="num">{{ course.mission_fn }} / {{ course.mission_all }}</span>
+                        <span>{{ mission.percent }}%</span>
+                      </div>
+                      <ProgressBar
+                        :percent="mission.percent"
+                        :tone="mission.tone === 'pending' ? 'warning' : mission.tone === 'ok' ? 'success' : 'muted'"
+                        thin
+                        style="margin-top: 4px"
+                      />
+                    </template>
+                    <span
+                      class="cell-sub"
+                      :class="{ 'warning-ink': course.if_open && course.progress_stale && !course.progress_pending }"
+                    >
+                      {{ mission.tone === "muted" ? mission.text : mission.pending ? `待完成 ${mission.pending} 项` : "任务点已完成" }}
                     </span>
                   </td>
                   <td>
                     <div class="row wrap" style="gap: 6px">
                       <button
-                        v-for="entry in featureKeys(course)"
+                        v-for="entry in entries"
                         :key="entry.key"
                         class="task-chip"
-                        :title="entry.task ? '查看任务详情' : '这个功能还没有任务'"
-                        :disabled="!entry.task"
-                        @click="entry.task && openTaskDetail(entry.task.id)"
+                        :title="entry.id ? '查看任务详情' : '这个功能还没有任务'"
+                        :disabled="!entry.id"
+                        @click="entry.id && openTaskDetail(entry.id)"
                       >
                         <span>{{ featureLabel(entry.key) }}</span>
-                        <StatusPill v-if="entry.task" :status="entry.task.status" :dot="false" />
-                        <span v-else class="tiny muted">未创建</span>
+                        <StatusPill v-if="entry.status" :status="entry.status" :dot="false" />
+                        <span v-else class="tiny muted">{{ course.task_history ? "未创建" : "暂无记录" }}</span>
                         <span
-                          v-if="entry.task?.progress?.percent !== null && entry.task"
+                          v-if="entry.percent != null"
                           class="tiny muted num"
                         >
-                          {{ entry.task.progress?.percent }}%
+                          {{ entry.percent }}%
                         </span>
                       </button>
                     </div>
-                    <span v-if="courseTasks(course).length > 3" class="cell-sub">
-                      还有 {{ courseTasks(course).length - 3 }} 条历史记录
+                    <span v-if="hidden > 0" class="cell-sub">
+                      还有 {{ hidden }} 条历史记录
                     </span>
                   </td>
                   <td>

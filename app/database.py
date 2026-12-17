@@ -106,6 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_account_recent ON tasks(account_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_course_recent ON tasks(account_id, course_id, class_id, feature, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS task_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -302,8 +303,22 @@ class Database:
 
     def list_courses(self, account_id: str) -> list:
         return self._query(
-            "SELECT * FROM courses WHERE account_id = ? ORDER BY name", (account_id,)
+            "SELECT * FROM courses WHERE account_id = ? ORDER BY name, course_id, class_id", (account_id,)
         )
+
+    def recent_course_keys(self, account_id: str, since: float) -> list:
+        """自动同步可复用的进度。新任务和仍在执行的任务都可能改变平台进度。"""
+        rows = self._query(
+            """SELECT c.course_id, c.class_id, c.cpi FROM courses c
+               WHERE c.account_id = ? AND c.if_open = 1 AND c.progress_stale = 0
+                 AND c.synced_at BETWEEN ? AND ?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM tasks t WHERE t.account_id = c.account_id
+                       AND t.course_id = c.course_id AND t.class_id = c.class_id
+                       AND (t.started_at >= c.synced_at OR t.finished_at >= c.synced_at
+                            OR t.status NOT IN ('pending','succeeded','stopped','failed','interrupted'))
+                 )""", (account_id, since, time.time()))
+        return [(r["course_id"], r["class_id"], r["cpi"]) for r in rows]
 
     def course_counts(self) -> dict:
         rows = self._query("SELECT account_id, COUNT(*) AS total FROM courses GROUP BY account_id")
@@ -324,10 +339,35 @@ class Database:
                                mission_fn, mission_all, synced_at, progress_stale
                         FROM courses WHERE account_id IN ({_marks(ids)})
                         ORDER BY account_id, name, course_id, class_id""", ids)
+                indexed = {}
                 for row in courses:
+                    row["task_history"] = {}
                     grouped[row["account_id"]]["courses"].append(row)
+                    indexed[row["account_id"], row["course_id"], row["class_id"]] = row
                 scope = f"account_id IN ({_marks(ids)}) AND feature IN ({_marks(features)})"
                 params = (*ids, *features)
+                # 账号的最近 12 条完整结果不覆盖全部课程。额外只取各班级、功能的
+                # 最近一条终态任务索引和历史总数，避免读取所有参数和任务点明细。
+                if indexed:
+                    history = self._query(
+                        f"""WITH ranked AS (
+                                SELECT account_id, course_id, class_id, feature, id, status,
+                                       ROW_NUMBER() OVER (
+                                           PARTITION BY account_id, course_id, class_id, feature
+                                           ORDER BY created_at DESC, id DESC
+                                       ) AS position,
+                                       COUNT(*) OVER (
+                                           PARTITION BY account_id, course_id, class_id, feature
+                                       ) AS n
+                                FROM tasks WHERE {scope} AND status IN ({_marks(TERMINAL_STATUSES)})
+                            )
+                            SELECT * FROM ranked WHERE position = 1""", (*params, *TERMINAL_STATUSES))
+                    for row in history:
+                        course = indexed.get((row["account_id"], row["course_id"], row["class_id"]))
+                        if course is not None:
+                            course["task_history"][row["feature"]] = {
+                                "id": row["id"], "status": row["status"], "count": row["n"],
+                            }
                 counts = self._query(
                     f"SELECT account_id, status, COUNT(*) AS n FROM tasks WHERE {scope} "
                     "GROUP BY account_id, status", params)
@@ -773,7 +813,7 @@ class Database:
                 self._clear_event_buffer()
 
     def list_events(self, task_id: str, after_id: int = 0, limit: int = 200,
-                    level: str = None, event: str = None, latest: bool = False,
+                    level: str = None, event: str | tuple[str, ...] = None, latest: bool = False,
                     business: bool = False, stage: str = None,
                     since: float = 0, until: float = 0,
                     q: str = None, before_id: int = 0) -> list:
@@ -788,7 +828,12 @@ class Database:
             else:
                 clauses.append("level = ?")
                 params.append(level)
-        if event and event != "all":
+        if isinstance(event, tuple):
+            if not event:
+                return []
+            clauses.append(f"event IN ({_marks(event)})")
+            params.extend(event)
+        elif event and event != "all":
             clauses.append("event = ?")
             params.append(event)
         # v2.4.0 T10.8：日志页检索扩展——阶段/时间窗/关键词，与 after_id 游标可组合

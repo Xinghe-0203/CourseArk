@@ -154,6 +154,8 @@ async function handleVerifyCaptured(data: DesktopVerifyCaptured) {
 
 onMounted(() => {
   initTheme();
+  // 仅主页面打开触发一次。迷你监控窗和页面切换不发起额外同步。
+  if (!isMini.value) void api.accounts.syncOnOpen().catch(() => undefined);
   void initialize();
   window.addEventListener("keydown", onKeydown);
   unsubscribeVerify = onDesktopVerifyCaptured(handleVerifyCaptured);

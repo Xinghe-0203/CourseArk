@@ -220,11 +220,11 @@ class RequestClient:
         self._cooldown.succeeded(time.time() if started_at is None else started_at)
         return response if if_full_back else response.text
 
-    def _request(self, method, url, headers, full, data=None):
+    def _request(self, method, url, headers, full, data=None, *, timeout=None):
         writing = method == "POST"
         retries = 0 if writing or _single_attempt.get() else self._max_retries
         kwargs = {"url": url, "headers": self._inject_ua(headers or self._glo_headers),
-                  "timeout": self._glo_timeout}
+                  "timeout": self._glo_timeout if timeout is None else timeout}
         if writing:
             # 307/308 重定向会再次发送表单，提交结果不明确时不能自动重放。
             kwargs.update(data=data, allow_redirects=False)
@@ -254,8 +254,8 @@ class RequestClient:
             logger.warning(f"{method} {host} 读取失败，{reason}，{delay:g} 秒后重试（{attempt + 1}/{retries}）")
             runtime.sleep(delay)
 
-    def get(self, url: str, headers: dict = None, if_full_back: bool = False):
-        return self._request("GET", url, headers, if_full_back)
+    def get(self, url: str, headers: dict = None, if_full_back: bool = False, *, timeout=None):
+        return self._request("GET", url, headers, if_full_back, timeout=timeout)
 
     def post(self, url: str, headers: dict = None, data=None, if_full_back: bool = False):
         return self._request("POST", url, headers, if_full_back, data)
@@ -282,8 +282,8 @@ def get_external_session() -> requests.Session:
     return get_client().external_session
 
 
-def get(url: str, headers: dict = None, if_full_back: bool = False):
-    return get_client().get(url, headers, if_full_back)
+def get(url: str, headers: dict = None, if_full_back: bool = False, *, timeout=None):
+    return get_client().get(url, headers, if_full_back, timeout=timeout)
 
 
 def post(url: str, headers: dict = None, data=None, if_full_back: bool = False):

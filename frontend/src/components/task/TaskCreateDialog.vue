@@ -15,6 +15,10 @@ import {
   Users,
 } from "lucide-vue-next";
 import { api, describeError } from "../../api";
+import { accountTitle } from "../../services/accountSync";
+import { courseKey } from "../../course";
+import { missionState } from "../../mission";
+import { overrideError, overrideParams, scheduleError, type TaskOverrides } from "../../taskOptions";
 import { examUrlError, matchesExamSession, prefilledCourse } from "../../catalog";
 import { useCourseCatalog, type CatalogTarget } from "../../useCourseCatalog";
 import { closeCreate, loadSettings, navigate, refresh, state } from "../../store";
@@ -24,7 +28,7 @@ import Callout from "../ui/Callout.vue";
 import EmptyState from "../ui/EmptyState.vue";
 import ModalShell from "../ui/ModalShell.vue";
 import StatusPill from "../ui/StatusPill.vue";
-import type { AccountWorkspace, CatalogItem, Course, SelectionParams } from "../../types";
+import type { AccountWorkspace, CatalogItem, SelectionParams } from "../../types";
 
 const emit = defineEmits<{ (e: "close"): void }>();
 
@@ -43,15 +47,16 @@ const scheduleAt = ref("");
 const note = ref("");
 
 // 高级选项（只提交用户真正改过的值）
-const overrides = reactive({
-  videoMode: "" as "" | "instant" | "real_time" | "hybrid",
-  videoWorkers: null as number | null,
-  randomProgress: null as boolean | null,
-  answerMode: "" as "" | "ai" | "manual",
-  noAnswerAction: "" as "" | "skip" | "random",
-  submitDelay: null as number | null,
-  autoSubmit: null as boolean | null,
+const overrides = reactive<TaskOverrides>({
+  videoMode: "",
+  videoWorkers: null,
+  randomProgress: null,
+  answerMode: "",
+  noAnswerAction: "",
+  submitDelay: null,
+  autoSubmit: null,
 });
+const savingPreset = ref(false);
 
 const presets = ref<{ id: string; name: string; params: Record<string, unknown> }[]>([]);
 const presetName = ref("");
@@ -59,10 +64,6 @@ const presetId = ref("");
 
 const features = featureOptions;
 const featureLabel = computed(() => features.find((item) => item.key === feature.value)?.label || "");
-
-function courseKey(accountId: string, course: Course): string {
-  return [accountId, course.course_id, course.class_id].join(":");
-}
 
 const selectedAccountWorkspaces = computed(() =>
   workspaces.value.filter((item) => selectedAccounts.value.includes(item.account.id)),
@@ -172,33 +173,22 @@ const blockReason = computed(() => {
     if (catalogError.value) return "考试/作业列表读取失败，请重试或改用「全部待做」";
     if (!catalogSelected.value.length) return "请至少勾选一项，或切换回「全部待做」";
   }
-  if (scheduleMode.value === "later") {
-    if (!scheduleAt.value) return "请选择定时开始的时间";
-    if (scheduleStamp.value < Date.now() / 1000 + 30) return "定时开始时间需要比现在至少晚 30 秒";
-  }
-  return "";
+  const error = overrideError(overrides, feature.value === "course_all");
+  if (error) return error;
+  return scheduleMode.value === "later" ? scheduleError(scheduleStamp.value) : "";
 });
 
 const targetCount = computed(() => chosenCourses.value.length);
 
 async function submit() {
   if (blockReason.value || submitting.value) return;
+  if (scheduleMode.value === "later") {
+    const error = scheduleError(scheduleStamp.value);
+    if (error) return toast.warning(error);
+  }
   submitting.value = true;
   try {
-    const params: Record<string, unknown> = {};
-    if (feature.value === "course_all") {
-      const video: Record<string, unknown> = {};
-      if (overrides.videoMode) video.mode = overrides.videoMode;
-      if (overrides.videoWorkers !== null) video.max_workers = overrides.videoWorkers;
-      if (overrides.randomProgress !== null) video.random_progress = overrides.randomProgress;
-      if (Object.keys(video).length) params.video = video;
-    }
-    const answer: Record<string, unknown> = {};
-    if (overrides.answerMode) answer.mode = overrides.answerMode;
-    if (overrides.noAnswerAction) answer.no_answer_action = overrides.noAnswerAction;
-    if (overrides.submitDelay !== null) answer.submit_delay = overrides.submitDelay;
-    if (overrides.autoSubmit !== null) answer.auto_submit = overrides.autoSubmit;
-    if (Object.keys(answer).length) params.answer = answer;
+    const params = overrideParams(overrides, feature.value === "course_all");
     if (selectionParams.value) params.selection = selectionParams.value;
     if (feature.value === "exam" && scope.value === "url") {
       params.exam = { url: examUrl.value.trim() };
@@ -299,19 +289,21 @@ async function savePreset() {
     toast.warning("请先填写预设名称");
     return;
   }
-  const video: Record<string, unknown> = {};
-  if (overrides.videoMode) video.mode = overrides.videoMode;
-  if (overrides.videoWorkers !== null) video.max_workers = overrides.videoWorkers;
-  if (overrides.randomProgress !== null) video.random_progress = overrides.randomProgress;
-  const answer: Record<string, unknown> = {};
-  if (overrides.answerMode) answer.mode = overrides.answerMode;
-  if (overrides.noAnswerAction) answer.no_answer_action = overrides.noAnswerAction;
-  if (overrides.submitDelay !== null) answer.submit_delay = overrides.submitDelay;
-  if (overrides.autoSubmit !== null) answer.auto_submit = overrides.autoSubmit;
-  const created = await api.presets.create({ name, params: { video, answer } });
-  presets.value = [...presets.value, created];
-  presetName.value = "";
-  toast.success(`已保存预设「${created.name}」`);
+  if (savingPreset.value) return;
+  const includeVideo = feature.value === "course_all";
+  const error = overrideError(overrides, includeVideo);
+  if (error) return toast.warning(error);
+  savingPreset.value = true;
+  try {
+    const created = await api.presets.create({ name, params: overrideParams(overrides, includeVideo) });
+    presets.value = [...presets.value, created];
+    presetName.value = "";
+    toast.success(`已保存预设「${created.name}」`);
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    savingPreset.value = false;
+  }
 }
 
 function statusOf(item: CatalogItem): string {
@@ -367,7 +359,7 @@ function isDone(item: CatalogItem): boolean {
         <div v-if="!workspaces.length">
           <EmptyState
             title="还没有添加账号"
-            hint="先在「账号」页添加学习通账号，验证登录并同步课程后再创建任务。"
+            hint="在「账号」页添加并启用学习通账号，自动同步到课程后即可创建任务。"
           >
             <template #icon><Users :size="18" /></template>
             <button class="btn primary" @click="emit('close'); navigate('accounts')">去添加账号</button>
@@ -385,7 +377,7 @@ function isDone(item: CatalogItem): boolean {
               @click="toggleAccount(workspace.account.id)"
             >
               <Users :size="12" />
-              {{ workspace.account.label || workspace.account.username_masked || workspace.account.username }}
+              {{ accountTitle(workspace.account) }}
               <span
                 class="dot"
                 :style="{
@@ -409,7 +401,7 @@ function isDone(item: CatalogItem): boolean {
               <div class="row between">
                 <div class="row" style="gap: 8px">
                   <GraduationCap :size="15" />
-                  <b>{{ workspace.account.label || workspace.account.username_masked }}</b>
+                  <b>{{ accountTitle(workspace.account) }}</b>
                   <StatusPill
                     :tone="loginState(workspace.account).tone"
                     :label="loginState(workspace.account).text"
@@ -444,6 +436,9 @@ function isDone(item: CatalogItem): boolean {
                   <span v-if="course.class_id" class="tiny muted nowrap">班级 {{ course.class_id }}</span>
                   <span class="tiny muted nowrap">{{ course.author }}</span>
                   <span v-if="!course.if_open" class="pill tone-muted">已关闭</span>
+                  <span v-else-if="course.progress_stale || !course.mission_all" class="tiny muted nowrap">
+                    {{ missionState(course, course.progress_pending).text }}
+                  </span>
                   <span v-else class="tiny muted nowrap">任务点 {{ course.mission_fn }}/{{ course.mission_all }}</span>
                 </label>
               </div>
@@ -491,7 +486,7 @@ function isDone(item: CatalogItem): boolean {
           <template v-else>
             <div class="row between">
               <span class="small muted">
-                {{ chosenCourses[0]?.workspace.account.label }} · {{ chosenCourses[0]?.course.name }}
+                {{ chosenCourses[0] ? accountTitle(chosenCourses[0].workspace.account) : "" }} · {{ chosenCourses[0]?.course.name }}
               </span>
               <button class="btn sm secondary" :disabled="catalogLoading" @click="loadCatalog(true)">
                 <RefreshCw :size="13" :class="{ spin: catalogLoading }" />刷新列表
@@ -563,7 +558,7 @@ function isDone(item: CatalogItem): boolean {
         <input
           v-model="note"
           class="input"
-          maxlength="80"
+          maxlength="200"
           placeholder="例如：晚自习补第一章；这条备注会显示在任务列表里"
         />
       </section>
@@ -591,7 +586,7 @@ function isDone(item: CatalogItem): boolean {
                 v-model.number="overrides.videoWorkers"
                 class="input"
                 type="number"
-                min="1"
+                min="0"
                 max="200"
                 :placeholder="`默认 ${defaultsVideo().max_workers ?? 8}`"
               />
@@ -639,6 +634,7 @@ function isDone(item: CatalogItem): boolean {
                 type="number"
                 min="0"
                 max="600"
+                step="any"
                 :placeholder="`默认 ${defaultsAnswer().submit_delay ?? 2}`"
               />
             </div>
@@ -667,8 +663,8 @@ function isDone(item: CatalogItem): boolean {
               <option v-for="preset in presets" :key="preset.id" :value="preset.id">{{ preset.name }}</option>
             </select>
             <button class="btn sm secondary" :disabled="!presetId" @click="applyPreset">载入</button>
-            <input v-model="presetName" class="input" style="width: 180px" placeholder="预设名称" />
-            <button class="btn sm secondary" @click="savePreset">
+            <input v-model="presetName" maxlength="64" class="input" style="width: 180px" placeholder="预设名称" />
+            <button class="btn sm secondary" :disabled="savingPreset" @click="savePreset">
               <Plus :size="13" />保存为预设
             </button>
           </div>

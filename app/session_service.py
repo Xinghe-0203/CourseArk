@@ -14,6 +14,7 @@ import time
 import uuid
 
 from . import accounts
+from courseark.platform.profile import nickname
 from courseark.redaction import redact
 from courseark.platform.urls import platform_url
 from .store import SettingsStore
@@ -146,7 +147,10 @@ class SessionService:
             return {key: self._public_state(key, data.get(key)) for key in account_ids}
 
     def _public_state(self, account_id, entry):
-        common = {"revision": self._revision(account_id), "browser": self._browser_states.get(account_id, {})}
+        common = {
+            "revision": self._revision(account_id), "browser": self._browser_states.get(account_id, {}),
+            "fetching": account_id in _running, "last_result": self._last_result.get(account_id, {}),
+        }
         if not isinstance(entry, dict) or not isinstance(entry.get("cookies"), list):
             return {**common, "has_session": False}
         cookies = self.normalize_cookies(entry["cookies"])
@@ -161,7 +165,7 @@ class SessionService:
             "has_session": bool(cookies),
             "cookie_count": len(cookies),
             "saved_at": saved_at,
-            "display_name": entry.get("display_name", ""),
+            "display_name": nickname(entry.get("display_name"), uid=entry.get("uid")),
             "fresh": bool(cookies) and time.time() - saved_at < 6 * 3600,
         }
 
@@ -210,7 +214,7 @@ class SessionService:
     # 获取会话（子进程登录）
     # --------------------------------------------------------
 
-    def fetch(self, account_id: str, blocking: bool = False) -> dict:
+    def fetch(self, account_id: str, blocking: bool = False, *, on_verified=None) -> dict:
         account = accounts.get_account(account_id, public=False)
         if not account:
             raise KeyError("账号不存在")
@@ -263,14 +267,18 @@ class SessionService:
                 failure = "读取会话结果失败，请重试"
             finally:
                 code = wait_exit(process, kill_on_timeout=True)
+                verified = None
                 with _lock:
                     if _running.get(account_id) is reservation:
                         try:
                             with accounts.current_credentials(account) as current:
                                 if current and not self._shutting_down:
-                                    self._finish_login(account_id, result, failure, code)
+                                    verified = self._finish_login(account_id, result, failure, code)
                         finally:
                             _running.pop(account_id, None)
+                # 释放账号和会话锁后再启动只读同步。同一份登录结果只消费一次。
+                if verified and on_verified and not self._shutting_down:
+                    on_verified(account, verified)
 
         if blocking:
             _consume()
@@ -294,6 +302,10 @@ class SessionService:
         self._last_result[account_id] = {
             "ok": not bool(failure), "message": failure or "会话已保存", "at": time.time(),
         }
+
+        if not failure:
+            return {"cookies": cookies, "uid": result.get("uid", ""), "name": name}
+        return None
 
     def last_result(self, account_id: str) -> dict:
         with _lock:

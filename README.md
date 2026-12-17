@@ -3,10 +3,10 @@
 <p align="center">在自己的电脑上管理学习通账号、同步课程进度、安排任务，查清哪一项没完成。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.0/CourseArk-3.1.0-Setup.exe">下载 Windows 安装版</a></strong>
-  · <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.0/CourseArk-3.1.0-Portable.exe">下载便携版</a></strong>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.0/SHA256SUMS.txt">SHA-256 校验值</a>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/tag/v3.1.0">v3.1.0 发布说明</a>
+  <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.1/CourseArk-3.1.1-Setup.exe">下载 Windows 安装版</a></strong>
+  · <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.1/CourseArk-3.1.1-Portable.exe">下载便携版</a></strong>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.1/SHA256SUMS.txt">SHA-256 校验值</a>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/tag/v3.1.1">v3.1.1 发布说明</a>
 </p>
 
 <picture>
@@ -22,12 +22,12 @@
 | --- | --- | --- |
 | Windows x64 安装版 | 运行 `Setup.exe`，按提示安装 | `%APPDATA%\AutoCxWebUI` |
 | Windows x64 便携版 | 直接运行 `Portable.exe`，无需安装 | 与安装版共用数据，移动程序不会带走数据 |
-| 本地网页版 | 下载[源码](https://github.com/Xinghe-0203/CourseArk/archive/refs/tags/v3.1.0.zip)，安装 Python 3.10 或更高版本 | 项目下的 `data/` |
+| 本地网页版 | 下载[源码](https://github.com/Xinghe-0203/CourseArk/archive/refs/tags/v3.1.1.zip)，安装 Python 3.10 或更高版本 | 项目下的 `data/` |
 
-两个桌面版本均内置 Python。安装包和便携包未做代码签名。下载后可在 PowerShell 运行 `Get-FileHash .\CourseArk-3.1.0-Portable.exe -Algorithm SHA256`，与上方校验文件中的同名条目比对。
+两个桌面版本均内置 Python。安装包和便携包未做代码签名。下载后可在 PowerShell 运行 `Get-FileHash .\CourseArk-3.1.1-Portable.exe -Algorithm SHA256`，与上方校验文件中的同名条目比对。
 
 > [!IMPORTANT]
-> **从旧版升级前，请退出所有课舟进程，复制整个数据目录作为备份。** v3.1.0 首次启动会升级本地数据库。需要回退时，请配合原版本恢复整份备份。
+> **从旧版升级前，请退出所有课舟进程，复制整个数据目录作为备份。** 从 v3.1.0 之前的版本升级时，首次启动会更新本地数据库。需要回退时，请配合原版本恢复整份备份。
 
 <details>
 <summary><strong>运行本地网页版</strong></summary>
@@ -47,14 +47,23 @@ python run.py --open
 
 ## 从账号到任务
 
-1. **添加账号**　在「账号」添加自己有权使用的账号，点击「验证登录」，成功后点击「同步课程」。
-2. **核对课程**　在「课程」选择账号，确认课程和班级。每行显示平台同步的任务点进度和最近任务。同步中断时，课舟保留上次成功的进度并提示刷新。
+1. **添加账号**　在「账号」添加自己有权使用的账号。启用后，课舟会自动验证登录、获取学习通昵称并同步课程，保留手填备注。
+2. **核对课程**　在「课程」选择账号，确认课程和班级。名单先显示，任务点进度随查询逐门更新。已关闭的课程仍可查看历史任务。
 3. **创建任务**　点击课程旁的「创建任务」，选择课程任务点、独立作业或独立考试。核对处理范围、提交选项和开始时间后再创建。右上角「新建任务」也支持批量选择课程。
 4. **跟踪进度**　在「任务 → 进行中」查看定时开始时间、队列位置和暂停状态。离开任务页后，仍可通过底部运行条打开详情。
 
 | 按账号核对课程与班级 | 在深色模式下查看任务队列 |
 | :---: | :---: |
 | [![课程页显示各班级的任务点进度与最近任务](docs/screenshots/courses.png)](docs/screenshots/courses.png) | [![任务列表显示定时、排队、暂停和运行状态](docs/screenshots/tasks-dark.png)](docs/screenshots/tasks-dark.png) |
+
+<details>
+<summary>查看自动同步课程的过程</summary>
+
+每次打开应用时，课舟都会刷新已启用账号的课程名单。最近 15 分钟内未发生变化的课程可以沿用已有进度。要立即获取全部开放课程的最新进度，请点击「同步课程」。
+
+![课程名单已显示，部分课程正在同步进度，已关闭的课程单独标出](docs/screenshots/sync-preview.png)
+
+</details>
 
 <details>
 <summary>查看新建任务和任务点明细</summary>

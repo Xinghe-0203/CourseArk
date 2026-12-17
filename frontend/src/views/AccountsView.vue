@@ -14,6 +14,7 @@ import {
   Users,
 } from "lucide-vue-next";
 import { api, describeError } from "../api";
+import { accountTitle, loginNotice, syncText } from "../services/accountSync";
 import { act, refresh, state } from "../store";
 import { toast } from "../services/toast";
 import { confirm } from "../services/confirm";
@@ -47,8 +48,7 @@ async function verifyLogin(account: Account) {
   await act(
     "verify-" + account.id,
     () => api.accounts.session(account.id),
-    (result: { started: boolean; reason: string }) =>
-      result.started ? "已开始验证登录，几秒后状态会更新" : result.reason || "验证登录没有开始",
+    loginNotice,
   );
   verifyBusy.value = "";
 }
@@ -89,7 +89,7 @@ async function toggleEnabled(account: Account, enabled: boolean) {
   await act(
     "toggle-" + account.id,
     () => api.accounts.update(account.id, { enabled }),
-    enabled ? "已启用这个账号" : "已停用这个账号（不会再为它创建任务）",
+    (result) => result.login_error || (enabled ? (result.login_started ? "已启用，正在验证并同步课程" : "已启用这个账号") : "已停用这个账号（不会再为它创建任务）"),
   );
 }
 
@@ -171,7 +171,7 @@ const lastResult = (account: Account): string => {
     <div v-if="!accounts.length" class="card">
       <EmptyState
         title="还没有学习通账号"
-        hint="添加账号后，点「验证登录」确认能登录，再「同步课程」把课程列表拉下来，就可以创建任务了。"
+        hint="添加并启用账号后，课舟会自动验证登录、读取昵称和同步课程。"
       >
         <template #icon><Users :size="20" /></template>
         <button class="btn primary" @click="addAccount">添加第一个账号</button>
@@ -194,9 +194,9 @@ const lastResult = (account: Account): string => {
           <tbody>
             <tr v-for="account in accounts" :key="account.id">
               <td>
-                <span class="cell-main">{{ account.label || "（未命名）" }}</span>
+                <span class="cell-main">{{ accountTitle(account) }}</span>
                 <span class="cell-sub">{{ account.username_masked || account.username }}</span>
-                <span v-if="account.display_name" class="cell-sub">
+                <span v-if="account.display_name && account.display_name !== accountTitle(account)" class="cell-sub">
                   平台昵称：{{ account.display_name }}
                 </span>
               </td>
@@ -211,7 +211,7 @@ const lastResult = (account: Account): string => {
               <td class="course-total">
                 <span class="num">{{ account.course_count }}</span>
                 <span class="cell-sub">
-                  <template v-if="account.syncing">同步中…</template>
+                  <span v-if="account.syncing" role="status">{{ syncText(account) }}</span>
                   <template v-else-if="account.last_sync_status === 'ok'">
                     已同步 {{ shortStamp(account.last_sync_at) }}
                   </template>
@@ -248,13 +248,13 @@ const lastResult = (account: Account): string => {
                 <div class="row wrap" style="gap: 6px">
                   <button
                     class="btn sm secondary"
-                    :disabled="Boolean(account.session?.fetching) || Boolean(verifyBusy)"
+                    :disabled="Boolean(account.session?.fetching) || Boolean(verifyBusy) || account.syncing"
                     @click="verifyLogin(account)"
                   >
                     <Loader2 v-if="account.session?.fetching || verifyBusy === account.id" :size="13" class="spin" />
                     <LogIn v-else :size="13" />验证登录
                   </button>
-                  <button class="btn sm secondary" :disabled="account.syncing" @click="syncCourses(account)">
+                  <button class="btn sm secondary" :disabled="account.syncing || account.session?.fetching || state.busy.has('sync-' + account.id)" @click="syncCourses(account)">
                     <RefreshCw :size="13" :class="{ spin: account.syncing }" />同步课程
                   </button>
                   <button

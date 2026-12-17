@@ -12,6 +12,7 @@ from lxml import etree
 from courseark.errors import LoginException, RequestException
 from courseark.platform.http import post as doPost, encrypt_des, DEFAULT_USER_AGENT
 from courseark.platform.course import Course
+from courseark.platform.profile import login_nickname, page_nickname
 
 
 class User:
@@ -79,9 +80,7 @@ class User:
 
     def _on_login_success(self, rsp, rsp_json):
         self.uid = rsp.cookies.get('_uid') or ""
-        self.name = rsp_json.get("name") or ""
-        if not self.name or self.name == "None":
-            self.name = self.uid or self.username
+        self.name = login_nickname(rsp_json, uid=self.uid, username=self.username)
 
         # 拼接cookie字符串
         cookie_str = ""
@@ -113,6 +112,42 @@ class User:
         except Exception as e:
             logger.debug(f"同步cookies到Session失败: {e}")
 
+    @classmethod
+    def from_verified_session(cls, username, session):
+        """仅复用当前账号刚刚验证的会话，读课程时无需再次提交密码。"""
+        from courseark.platform.http import get_session
+
+        user = cls.__new__(cls)
+        user.username = username
+        user.uid = str(session.get("uid") or "")
+        user.name = login_nickname(session, username=username, uid=user.uid)
+        user.cookie_str = ""
+        user.course_list = []
+        user.headers = {}
+        cookies = session.get("cookies") or []
+        ids = {c["value"] for c in cookies if c.get("name") == "_uid"}
+        if not cookies or (ids and ids != {user.uid}):
+            raise LoginException("会话与账号不匹配，请重新验证登录")
+        jar = get_session().cookies
+        for cookie in cookies:
+            domain = str(cookie.get("domain") or "").lower()
+            if domain.lstrip(".") != "chaoxing.com" and not domain.endswith(".chaoxing.com"):
+                raise LoginException("登录会话的域名无效，请重新验证登录")
+            jar.set(cookie["name"], cookie["value"], domain=domain,
+                    path=cookie.get("path") or "/", secure=bool(cookie.get("secure")),
+                    expires=cookie.get("expires") or None)
+        return user
+
+    def read_nickname(self):
+        """登录响应和课程页均未返回昵称时，再从个人主页读取。"""
+        from courseark.platform.http import get, single_attempt_reads
+
+        if not self.name:
+            with single_attempt_reads():
+                html = get("https://i.chaoxing.com/base", headers=self.headers, timeout=5)
+            self.name = page_nickname(etree.HTML(html), username=self.username, uid=self.uid)
+        return self.name
+
     def get_courses(self):
         """获取课程列表"""
         from courseark.platform.http import get as doGet, xpath_first
@@ -124,6 +159,8 @@ class User:
         ele = etree.HTML(html)
         if ele is None or not ele.xpath("//ul[@id='courseList']"):
             raise RequestException("课程列表页面无法识别，请检查登录状态或平台验证")
+        if not getattr(self, "name", ""):
+            self.name = page_nickname(ele, username=getattr(self, "username", ""), uid=getattr(self, "uid", ""))
         courses = []
         course_ele = ele.xpath("//ul[@id='courseList']/li")
         for item in course_ele:

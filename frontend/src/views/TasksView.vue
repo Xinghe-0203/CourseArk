@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { accountTitle } from "../services/accountSync";
 import { computed, onUnmounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import {
@@ -223,7 +224,7 @@ async function removeSelected() {
 const accountOptions = computed(() =>
   state.accounts.map((account) => ({
     value: account.id,
-    label: account.label || account.username_masked || account.username,
+    label: accountTitle(account),
   })),
 );
 

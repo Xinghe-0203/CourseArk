@@ -22,6 +22,7 @@ import type {
   Overview,
   RunCreateBody,
   RunCreated,
+  SessionInfo,
   Task,
   TaskEvent,
   TaskListResponse,
@@ -128,10 +129,13 @@ export async function request<T>(
       clearTimeout(timer);
     }
   };
-  if (method !== "GET") return execute();
+  // 写入前启动的读取可能还在返回旧快照，写入后的刷新不能复用它。
+  if (method !== "GET") return execute().finally(() => inflight.clear());
   const key = path;
   if (inflight.has(key)) return inflight.get(key) as Promise<T>;
-  const result = execute().finally(() => inflight.delete(key));
+  const result = execute().finally(() => {
+    if (inflight.get(key) === result) inflight.delete(key);
+  });
   inflight.set(key, result);
   return result;
 }
@@ -157,8 +161,10 @@ export const api = {
     update: (id: string, body: Partial<{ username: string; password: string; label: string; enabled: boolean }>) =>
       request<Account>(`/accounts/${id}`, "PATCH", body),
     remove: (id: string) => request<{ ok: boolean }>(`/accounts/${id}`, "DELETE"),
+    syncOnOpen: () => request<{ started: boolean }>("/accounts/sync-on-open", "POST"),
     sync: (id: string) => request<{ started: boolean; reason: string }>(`/accounts/${id}/sync`, "POST"),
-    session: (id: string) => request<{ started: boolean; reason: string }>(`/accounts/${id}/session`, "POST"),
+    session: (id: string) => request<{ started: boolean; reason: string; auto_sync?: boolean }>(`/accounts/${id}/session`, "POST"),
+    sessionStatus: (id: string) => request<SessionInfo>(`/accounts/${id}/session`),
     dropSession: (id: string) => request<{ ok: boolean }>(`/accounts/${id}/session`, "DELETE"),
     sessionCookies: (id: string) =>
       request<{ items: Record<string, unknown>[]; revision: string }>(`/accounts/${id}/session/cookies`),
@@ -224,7 +230,7 @@ export const api = {
       id: string,
       params: {
         after_id?: number;
-          before_id?: number;
+        before_id?: number;
         limit?: number;
         level?: string;
         stage?: string;

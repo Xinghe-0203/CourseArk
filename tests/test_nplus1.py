@@ -98,6 +98,61 @@ def test_workspace_sql_upper_bound(app_client):
     assert baseline <= 10, f"/api/workspace/accounts SQL 数 {baseline} 超过上界"
 
 
+def test_workspace_course_history_is_not_truncated_to_the_account_recent_list(app_client):
+    client, db = app_client
+    account_id = _seed_workspace(client, db, n_tasks=32)
+    db.replace_courses(account_id, [{"course_id": "c0", "class_id": k} for k in ("k1", "k2", "k3")])
+    for task_id, group, feature, status in [
+        ("before", "k1", "course_all", "failed"),
+        ("other-class", "k2", "course_all", "interrupted"),
+        ("other-feature", "k1", "exam", "stopped"),
+        ("not-listed", "k1", "download", "succeeded"),
+    ]:
+        db.create_task({"id": task_id, "account_id": account_id, "course_id": "c0",
+                        "class_id": group, "feature": feature, "status": status, "created_at": 999})
+    db.create_task({"id": "other-account", "account_id": "another", "course_id": "c0",
+                    "class_id": "k3", "feature": "exam", "status": "succeeded"})
+    profile, = client.get("/api/workspace/accounts").json()["items"]
+    assert profile["account"]["course_count"] == 3
+    assert len(profile["recent"]) == 12
+    assert not any(task["course_id"] == "c0" for task in profile["recent"])
+    first, second, third = profile["courses"]
+    assert first["task_history"] == {
+        "course_all": {"id": "np-000", "status": "succeeded", "count": 2},
+        "exam": {"id": "other-feature", "status": "stopped", "count": 1},
+    }
+    assert second["task_history"] == {"course_all": {"id": "other-class", "status": "interrupted", "count": 1}}
+    assert third["task_history"] == {}
+
+
+def test_truncated_work_plan_uses_the_full_sealed_snapshot(app_client):
+    client, db = app_client
+    units = {str(i): {"id": str(i), "name": "模拟视频" * 6} for i in range(125)}
+    for i in range(72):
+        units[str(i)]["status"] = "succeeded"
+    db.create_task({"id": "large-plan", "account_id": "test", "feature": "course_all", "status": "running",
+                    "stats": {"work": {"sealed": True, "units": units}}})
+    db.add_event("large-plan", "test", "work_plan", "计划", payload={"units": list(units.values())})
+    assert "truncated" in db.list_events("large-plan")[0]["payload_json"]
+    detail = client.get("/api/tasks/large-plan").json()
+    assert detail["unfinished_units"] == 53
+    assert client.get("/api/tasks").json()["items"][0]["unfinished_units"] == 53
+
+
+def test_task_timeline_limits_only_matching_events(app_client):
+    client, db = app_client
+    account_id = _seed_workspace(client, db, n_tasks=1)
+    db.add_event("np-000", account_id, "work_started", "开始", payload={"id": "v1"})
+    for _ in range(510):
+        db.add_event("np-000", account_id, "media_progress", "进度")
+    db.add_event("np-000", account_id, "work_result", "此前已完成",
+                 payload={"id": "v1", "status": "succeeded"})
+    rows = client.get("/api/tasks/np-000").json()["unit_timeline"]
+    assert [row["event"] for row in rows] == ["work_started", "work_result"]
+    assert rows[1]["status"] == "already_done"
+    assert main_module._unit_timeline("np-000", limit=1) == rows[1:]
+
+
 def test_many_accounts_constant_queries_and_separate_history(app_client, monkeypatch):
     client, db = app_client
     ids = []

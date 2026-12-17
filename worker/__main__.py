@@ -16,7 +16,9 @@ def main():
     profile = sys.argv[1]
     try:
         job = read_job(sys.stdin.buffer)
-        required = ["username", "password"]
+        required = ["username"]
+        if profile != "sync" or not isinstance(job.get("verified_session"), dict):
+            required.append("password")
         if profile == "task":
             required.extend(["task_id", "feature", "control_path"])
         else:

@@ -13,14 +13,18 @@ from .. import main
 router = APIRouter()
 
 
-@router.get("/api/settings")
-def get_settings():
-    data = settings.masked()
+def _settings_view(snapshot=None):
+    data = settings.masked(snapshot)
     data["features"] = [{"key": key, "label": FEATURE_LABELS[key]}
                         for key in FEATURE_LABELS]
     data["storage"] = {**data.get('storage', {}), **settings.storage_info()}
     data["source_config"] = settings.source_config_info(inspect_content=False)
     return data
+
+
+@router.get("/api/settings")
+def get_settings():
+    return _settings_view()
 
 
 @router.patch("/api/settings")
@@ -32,7 +36,7 @@ def patch_settings(payload: dict = Body(default={})):
     取值被自动钳制或恢复默认时不报错，而是在响应顶层 adjustments 里回执。
     """
     try:
-        return settings.apply_updates(payload)
+        return _settings_view(settings.apply_updates(payload))
     except settings.SettingsValidationError as exc:
         raise ApiError(400, exc.message, code="invalid_setting", field=exc.path,
                        action="请修改该字段后重新保存")
@@ -72,7 +76,7 @@ def import_settings(payload: dict = Body(default={})):
         raise ApiError(400, "缺少要导入的设置内容（content 字段）", code="invalid_json",
                        action="请选择此前导出的设置 JSON 文件")
     try:
-        return settings.import_json(content)
+        return _settings_view(settings.import_json(content))
     except ValueError as exc:
         raise ApiError(400, str(exc), code="invalid_json",
                        action="请确认选择的是本应用导出的设置 JSON 文件")

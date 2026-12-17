@@ -74,14 +74,22 @@ describe("missionState", () => {
     expect(state.tone).toBe("ok");
     expect(state.percent).toBe(100);
   });
-  it("mission_all 为 0 且已同步时提示任务点未同步", () => {
+  it("区分平台明确返回零个任务点和等待同步", () => {
     expect(
       missionState(course({ mission_fn: 0, mission_all: 0, synced_at: 1700000000 }))
         .text,
-    ).toBe("任务点未同步");
+    ).toBe("暂无任务点");
     expect(missionState(course({ mission_fn: 0, mission_all: 0 })).text).toBe(
       "等待同步",
     );
+  });
+  it("已关闭、已保留的进度和读取失败分别说明", () => {
+    const closed = course({ if_open: false, progress_stale: true, mission_fn: 2, mission_all: 6 });
+    expect(missionState(closed, true)).toMatchObject({ text: "课程已关闭", pending: 0 });
+    expect(missionTotals([closed])).toEqual({ fn: 0, all: 0, synced: false });
+    expect(missionState(course({ progress_stale: true, synced_at: 1 })).text).toBe("沿用上次进度");
+    expect(missionState(course({ progress_stale: true, synced_at: 0 })).text).toBe("本次未获取进度");
+    expect(missionState(course({ mission_fn: 387, mission_all: 388 })).percent).toBe(99);
   });
   it("同步中优先显示同步状态", () => {
     expect(missionState(course({ mission_fn: 1, mission_all: 5 }), true).text).toBe(

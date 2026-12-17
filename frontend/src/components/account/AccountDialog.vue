@@ -56,23 +56,17 @@ async function submit() {
   saving.value = true;
   error.value = "";
   try {
-    if (editing.value && props.account) {
-      await api.accounts.update(props.account.id, {
-        label: form.label.trim(),
-        username: form.username.trim(),
-        password: form.password || undefined,
-        enabled: form.enabled,
-      });
-      toast.success("账号已更新");
-    } else {
-      await api.accounts.create({
-        username: form.username.trim(),
-        password: form.password,
-        label: form.label.trim(),
-        enabled: form.enabled,
-      });
-      toast.success("账号已添加");
-    }
+    const values = {
+      username: form.username.trim(),
+      label: form.label.trim(),
+      enabled: form.enabled,
+    };
+    const saved = props.account
+      ? await api.accounts.update(props.account.id, { ...values, password: form.password || undefined })
+      : await api.accounts.create({ ...values, password: form.password });
+    if (saved.login_error) toast.warning(saved.login_error);
+    else toast.success((editing.value ? "账号已更新" : "账号已添加") +
+      (saved.login_started ? "，正在验证登录并同步课程" : ""));
     await refresh();
     emit("close");
   } catch (exc) {
@@ -86,7 +80,7 @@ async function submit() {
 <template>
   <ModalShell
     :title="editing ? '编辑账号' : '添加账号'"
-    subtitle="账号密码只保存在本机 data/accounts.json，不会上传"
+    subtitle="凭据保存在本机，启用后会向学习通验证登录并同步课程。"
     size="sm"
     @close="emit('close')"
   >
@@ -119,7 +113,7 @@ async function submit() {
         />
         <span v-if="fieldErrors.username" class="error-text">{{ fieldErrors.username }}</span>
         <span v-else-if="changingIdentity" class="hint">
-          更换账号会清除原会话和课程缓存。历史任务保留在原账号下，请为新账号重新同步课程。
+          更换账号会清除原会话和课程缓存。历史任务保留在原账号下，启用后会同步新账号的课程。
         </span>
         <span v-else class="hint">登录学习通用的手机号或账号。</span>
       </div>

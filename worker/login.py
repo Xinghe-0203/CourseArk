@@ -3,10 +3,13 @@ from courseark import runtime
 from courseark.platform.user import User
 
 
-def login(job, sink, *, load_courses: bool):
+def login(job, sink, *, load_courses: bool, verified_session=None):
     runtime.checkpoint()
-    sink.emit("login_started", "正在验证登录", stage="login")
-    user = User(job["username"], job["password"])
+    if verified_session is None:
+        sink.emit("login_started", "正在验证登录", stage="login")
+        user = User(job["username"], job["password"])
+    else:
+        user = User.from_verified_session(job["username"], verified_session)
     sink.emit("login_succeeded", "登录成功", stage="login")
     if load_courses:
         runtime.checkpoint()

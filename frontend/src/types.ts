@@ -28,6 +28,9 @@ export interface Account {
   enabled: boolean;
   course_count: number;
   syncing: boolean;
+  sync_progress?: { courses: number; total: number; done: number; cached: number } | null;
+  login_started?: boolean;
+  login_error?: string;
   login_state?: "ok" | "failed" | "unknown" | string;
   last_login_at?: string | null;
   last_sync_at?: string | null;
@@ -55,7 +58,10 @@ export interface AccountsStorage {
 // ------------------------------------------------------------
 
 export interface Course {
+  /** 工作台按账号、课程、班级分组的最近终态任务。旧服务没有该字段。 */
+  task_history?: Record<string, { id: string; status: string; count: number }>;
   progress_stale?: boolean;
+  progress_pending?: boolean;
   synced_at?: number;
   course_id: string;
   class_id: string;
@@ -98,6 +104,7 @@ export interface CoursesResponse {
   items: Course[];
   synced_at?: string | null;
   sync_status?: string;
+  sync_progress?: Account["sync_progress"];
   stale?: boolean;
   syncing?: boolean;
 }

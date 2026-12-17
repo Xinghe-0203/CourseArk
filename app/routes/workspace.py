@@ -3,7 +3,6 @@
 from fastapi import APIRouter
 
 from .. import accounts, sync_service
-from ..courses import course_view
 from ..task_model import ACTIVE_STATES, COURSE_FEATURES
 from .. import main
 
@@ -34,14 +33,14 @@ def account_workspace():
     precomputed = main._unfinished_units_batch(rows)
     batch = main._batch_info(rows)
     sessions = main.sessions.statuses(ids)
-    syncing = set(sync_service.syncing_accounts())
+    live = sync_service.live_snapshots(with_courses=True)
     items = []
     for account in profiles:
         key = account["id"]
         group = grouped[key]
         items.append({
-            "account": {**account, "syncing": key in syncing, "session": sessions[key]},
-            "courses": [course_view(course) for course in group["courses"]],
+            "account": sync_service.account_view(account, sessions[key], len(group["courses"]), live),
+            "courses": sync_service.course_views(group["courses"], live.get(key), history=True),
             "tasks": [main._task_view(row, precomputed, batch) for row in group["tasks"]],
             "recent": [main._task_view(row, precomputed, batch) for row in group["recent"]],
             "counts": _counts(group["statuses"]),

@@ -1,9 +1,8 @@
 """账号路由：账号 CRUD、课程同步、学习通会话（一键登录）、课程与目录查询。"""
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Request
 
 from .. import accounts, catalog_service, sync_service
-from ..courses import course_view
 from ..errors import ApiError
 from ..task_model import COURSE_FEATURES
 from .. import main
@@ -20,19 +19,20 @@ def list_accounts():
     items = accounts.list_accounts()
     counts = main.db.course_counts() if items else {}
     sessions = main.sessions.statuses(item["id"] for item in items) if items else {}
-    syncing = set(sync_service.syncing_accounts())
-    for item in items:
-        key = item["id"]
-        item["syncing"] = key in syncing
-        item["course_count"] = counts.get(key, 0)
-        item["session"] = {**sessions[key], "fetching": main.sessions.is_fetching(key),
-                           "last_result": main.sessions.last_result(key)}
+    live = sync_service.live_snapshots()
+    items = [sync_service.account_view(item, sessions[item["id"]], counts.get(item["id"], 0), live)
+             for item in items]
     payload = {"items": items}
     # 账号文件损坏：列表为空并不是「还没有账号」，必须把原因和恢复方式一起带回去
     status = accounts.storage_status()
     if not status["ok"]:
         payload["storage"] = status
     return payload
+
+
+@router.post("/api/accounts/sync-on-open")
+def sync_on_open(request: Request):
+    return {"started": main.sync_on_open(request.app)}
 
 
 @router.post("/api/accounts/recover")
@@ -45,11 +45,23 @@ def recover_accounts_file():
                        action="请手动修复 data/accounts.json 后重启本机服务")
 
 
+def _start_saved_login(account):
+    if not account.get("enabled") or main._auto_sync_disabled():
+        return account
+    try:
+        result = main.fetch_session(account["id"])
+    except (RuntimeError, KeyError):
+        # 保存已成功，不能返回创建失败让用户重复添加。
+        return {**account, "login_started": False, "login_error": "账号已保存，未能启动验证，请手动验证登录"}
+    return {**account, "login_started": result["started"]}
+
+
 @router.post("/api/accounts", status_code=201)
 def create_account(payload: main.AccountCreate):
     try:
-        return accounts.create_account(payload.username.strip(), payload.password,
-                                       payload.label, payload.enabled)
+        account = accounts.create_account(payload.username.strip(), payload.password,
+                                          payload.label, payload.enabled)
+        return _start_saved_login(account)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except accounts.AccountsFileError as exc:
@@ -77,11 +89,15 @@ def update_account(account_id: str, payload: main.AccountUpdate):
         if identity_changed:
             _ensure_idle(account_id)
         account = accounts.update_account(account_id, updates)
+        if password_changed or (previous.get("enabled") and not account["enabled"]):
+            sync_service.cancel_account(account_id)
         if identity_changed or password_changed:
             main.sessions.drop(account_id)
             main.db.delete_catalog(account_id)
         if identity_changed:
             main.db.replace_courses(account_id, [])
+        if identity_changed or password_changed or (account["enabled"] and not previous.get("enabled")):
+            return _start_saved_login(account)
         return account
     except KeyError:
         raise HTTPException(status_code=404, detail="账号不存在")
@@ -167,17 +183,14 @@ def session_cookies_import(account_id: str, payload: dict = Body(default={})):
 def session_status(account_id: str):
     if not accounts.get_account(account_id):
         raise HTTPException(status_code=404, detail="账号不存在")
-    status = main.sessions.status(account_id)
-    status["fetching"] = main.sessions.is_fetching(account_id)
-    status["last_result"] = main.sessions.last_result(account_id)
-    return status
+    return main.sessions.status(account_id)
 
 
 @router.post("/api/accounts/{account_id}/session")
 def session_fetch(account_id: str):
     """用账号密码换取登录 Cookie 并保存（供一键打开学习通使用）"""
     try:
-        result = main.sessions.fetch(account_id)
+        result = main.fetch_session(account_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="账号不存在")
     except RuntimeError as exc:
@@ -213,7 +226,7 @@ def open_chaoxing(account_id: str, payload: dict = Body(default={})):
         if not auto_fetch:
             raise HTTPException(status_code=409, detail="该账号还没有可用会话，请先获取会话")
         try:
-            result = main.sessions.fetch(account_id, blocking=True)
+            result = main.fetch_session(account_id, blocking=True)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         if not result.get("started") or not main.sessions.last_result(account_id).get("ok"):
@@ -238,13 +251,15 @@ def account_courses(account_id: str):
     if not account:
         raise HTTPException(status_code=404, detail="账号不存在")
     rows = main.db.list_courses(account_id)
-    items = [course_view(row) for row in rows]
+    live = sync_service.live_snapshots(with_courses=True).get(account_id)
+    items = sync_service.course_views(rows, live)
     return {
         "items": items,
         "synced_at": account.get("last_sync_at"),
         "sync_status": account.get("last_sync_status", ""),
         "stale": account.get("last_sync_status") in ("failed", "partial"),
-        "syncing": sync_service.is_syncing(account_id),
+        "syncing": live is not None,
+        "sync_progress": (live or {}).get("progress") or None,
     }
 
 

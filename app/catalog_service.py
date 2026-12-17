@@ -13,7 +13,7 @@ import time
 
 from courseark.redaction import redact
 
-from . import accounts
+from . import accounts, sync_service
 from .subprocess_runner import account_job, parse_record, spawn, stop_process
 
 CATALOG_TTL = 600
@@ -38,7 +38,10 @@ def fetch_catalog(db, account_id: str, course_id: str, kind: str = "work",
     if not account:
         raise KeyError("账号不存在")
 
-    course = db.get_course(account_id, course_id, class_id)
+    # 首次登录时界面先展示内存中的名册，目录也必须能识别这些尚未落盘的班级。
+    course = sync_service.preview_course(account_id, course_id, class_id)
+    if course is None:
+        course = db.get_course(account_id, course_id, class_id)
     if not course:
         raise ValueError("未找到对应的课程和班级，请先同步课程")
     class_id = course["class_id"]

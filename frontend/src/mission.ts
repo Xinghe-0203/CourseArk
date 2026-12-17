@@ -9,35 +9,21 @@ export interface MissionState {
   pending: number;
 }
 export function missionState(course: Course, syncing = false): MissionState {
-  const all = Math.max(0, Number(course.mission_all) || 0),
-    fn = Math.max(0, Number(course.mission_fn) || 0);
-  if (syncing)
-    return {
-      text: "同步中…",
-      tone: "muted",
-      percent: 0,
-      pending: Math.max(0, all - fn),
-    };
-  if (!all)
-    return {
-      text: course.synced_at ? "任务点未同步" : "等待同步",
-      tone: "muted",
-      percent: 0,
-      pending: 0,
-    };
-  const pending = Math.max(0, all - fn);
+  const { all, fn, percent, pending } = missionNumbers(course);
+  const muted = (text: string): MissionState => ({ text, tone: "muted", percent, pending });
+  if (course.if_open === false) return { ...muted("课程已关闭"), pending: 0 };
+  if (syncing) return muted("同步中…");
+  if (course.progress_stale) return muted(course.synced_at ? "沿用上次进度" : "本次未获取进度");
+  if (!all) return muted(course.synced_at ? "暂无任务点" : "等待同步");
   return {
-    text: pending
-      ? `已完成 ${fn} / ${all}，待完成 ${pending}`
-      : `已完成 ${all} / ${all}`,
+    text: pending ? `已完成 ${fn} / ${all}，待完成 ${pending}` : `已完成 ${all} / ${all}`,
     tone: pending ? "pending" : "ok",
-    percent: Math.min(100, Math.round((fn / all) * 100)),
+    percent,
     pending,
   };
 }
-/** 单个课程的「已完成 / 总数 / 待完成 / 百分比」四个数字。
- *  账号工作台的课程表与进度页此前各写一份 `numbersOf` / `missionNumbers`，
- *  逻辑完全相同；统一到一处，百分比口径（向下取整、夹在 0–100）只有一份。 */
+
+/** 只有已完成全部任务点时才显示 100%。 */
 export function missionNumbers(course: Pick<Course, "mission_fn" | "mission_all">) {
   const all = Math.max(0, Number(course.mission_all) || 0);
   const fn = Math.max(0, Number(course.mission_fn) || 0);
@@ -45,18 +31,18 @@ export function missionNumbers(course: Pick<Course, "mission_fn" | "mission_all"
     all,
     fn,
     pending: Math.max(0, all - fn),
-    percent: all ? Math.min(100, Math.round((fn / all) * 100)) : 0,
+    percent: all ? Math.min(fn < all ? 99 : 100, Math.round((fn / all) * 100)) : 0,
   };
 }
 
-/** 账号卡片顶部的任务点合计。 */
+/** 关闭课程保留历史快照，不计入当前可用课程的合计。 */
 export function missionTotals(courses: Course[]) {
   return courses.reduce(
-    (sum, course) => ({
-      fn: sum.fn + Math.max(0, Number(course.mission_fn) || 0),
-      all: sum.all + Math.max(0, Number(course.mission_all) || 0),
-      synced: sum.synced || Boolean(course.synced_at),
-    }),
+    (sum, course) => {
+      if (course.if_open === false) return sum;
+      const { fn, all } = missionNumbers(course);
+      return { fn: sum.fn + fn, all: sum.all + all, synced: sum.synced || Boolean(course.synced_at) };
+    },
     { fn: 0, all: 0, synced: false },
   );
 }

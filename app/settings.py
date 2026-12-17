@@ -709,14 +709,14 @@ def resolve(key_path: str, default=None):
     return _get_path(load(), key_path, default)
 
 
-def masked() -> dict:
-    """返回给前端的设置：敏感字段替换为 has_* 标记"""
-    data = load()
+def masked(snapshot: dict | None = None) -> dict:
+    """读取和写入回执共用的公开视图，不修改已持久化的设置。"""
+    data = load() if snapshot is None else copy.deepcopy(snapshot)
     for secret_path in SECRET_PATHS:
         value = _get_path(data, secret_path, "")
         _set_path(data, secret_path, "")
         flag = secret_path.replace(".", "_").replace("-", "_") + "_configured"
-        data.setdefault("secrets", {})[flag] = bool(str(value).strip())
+        data.setdefault("secrets", {})[flag] = bool(str(value or "").strip())
     return data
 
 

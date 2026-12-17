@@ -78,10 +78,10 @@ def test_auto_sync_thread_starts_when_enabled(sandbox, monkeypatch):
     assert thread.daemon is True
 
 
-def test_auto_sync_accounts_only_logged_in_and_idle(sandbox, monkeypatch):
+def test_auto_sync_accounts_enabled_and_idle(sandbox, monkeypatch):
     ok = accounts.create_account("13800000101", "pwd123", label="已登录")
     accounts.mark_login(ok["id"], True)
-    accounts.create_account("13800000102", "pwd123", label="未登录")
+    new = accounts.create_account("13800000102", "pwd123", label="未登录")
     busy = accounts.create_account("13800000103", "pwd123", label="同步中")
     accounts.mark_login(busy["id"], True)
     disabled = accounts.create_account("13800000105", "pwd123", enabled=False)
@@ -98,8 +98,8 @@ def test_auto_sync_accounts_only_logged_in_and_idle(sandbox, monkeypatch):
 
     main._auto_sync_accounts()
 
-    # 只同步登录状态 ok 且不在同步中的账号，并串行阻塞等待
-    assert calls == [(ok["id"], True)]
+    # 已启用但还没有同步过的账号也要自动拉取，停用中和同步中的账号跳过。
+    assert sorted(calls) == sorted([(ok["id"], True), (new["id"], True)])
 
 
 def test_auto_sync_failure_only_records_event(sandbox, monkeypatch):

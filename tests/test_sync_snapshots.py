@@ -42,6 +42,45 @@ def _roster(count, *, error=None):
     return SimpleNamespace(course_list=courses, uid="test", name="测试")
 
 
+def test_closed_courses_keep_their_history_without_failing_sync(db, monkeypatch):
+    monkeypatch.setattr(runtime, "sleep", Mock())
+    account_id = accounts.create_account("13800002281", "offline")["id"]
+    db.replace_courses(account_id, [_course(0, done=6)])
+    previous = db.get_course(account_id, "common", "0")
+    user = _roster(7)
+    for course in user.course_list[:-1]:
+        course.if_open = False
+        course.get_mission_progress.side_effect = ValueError("未找到课程任务点进度")
+    sink = Mock()
+    result = sync_courses(user, {}, sink)
+    assert len(result["courses"]) == 7
+    assert result["progress_missing"] == 0 and not result["course_errors"]
+    assert all(not c.get_mission_progress.called for c in user.course_list[:-1])
+    assert result["courses"][-1]["mission_fn"] == 6
+    assert not any(call.kwargs.get("level") == "warning" for call in sink.emit.call_args_list)
+    hub = events.EventHub()
+    sync_service._finalize(db, hub, account_id, result, "", 0)
+    assert accounts.get_account(account_id)["last_sync_status"] == "ok"
+    assert hub.replay_since(0)[0]["level"] == "success"
+    old = db.get_course(account_id, "common", "0")
+    assert old["mission_fn"] == 6 and old["synced_at"] == previous["synced_at"]
+    assert not old["if_open"] and not old["progress_stale"]
+    assert not course_view({**old, "progress_stale": 1})["progress_stale"]
+    assert db.get_course(account_id, "common", "1")["synced_at"] == 0
+    # 恢复开放但暂时读取失败时，仍要保留之前的进度并提示刷新。
+    db.replace_courses(account_id, [_course(0, available=False)])
+    reopened = db.get_course(account_id, "common", "0")
+    assert reopened["progress_stale"] and reopened["mission_fn"] == 6
+
+
+def test_missing_count_after_early_stop_only_includes_open_courses(monkeypatch):
+    monkeypatch.setattr(runtime, "sleep", Mock())
+    user = _roster(4, error=LoginException("登录已过期"))
+    user.course_list[1].if_open = user.course_list[3].if_open = False
+    result = sync_courses(user, {}, Mock())
+    assert result["progress_missing"] == 2 and len(result["course_errors"]) == 1
+
+
 def test_failure_cutoff_does_not_shorten_course_roster(db, monkeypatch):
     monkeypatch.setattr(runtime, "sleep", Mock())
     user = _roster(9, error=TimeoutError("read timed out"))

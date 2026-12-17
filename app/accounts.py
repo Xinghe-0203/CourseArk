@@ -20,6 +20,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from courseark.platform.profile import nickname
 from courseark.storage import atomic_write, write_json
 
 from . import paths
@@ -169,6 +170,7 @@ def public_view(account: dict, include_password: bool = False) -> dict:
     view["has_password"] = bool(password)
     view.setdefault("username", "")
     view["username_masked"] = mask_username(view["username"])
+    view["display_name"] = nickname(view.get("display_name"), username=view["username"])
     view.pop("session_cookies", None)
     if include_password:
         view["password"] = password
@@ -335,6 +337,12 @@ def _mark(account_id: str, fields: dict):
             return None
         for account in data["accounts"]:
             if account.get("id") == account_id:
+                if "display_name" in fields:
+                    name = nickname(fields["display_name"], username=account.get("username"))
+                    if name:
+                        fields["display_name"] = name
+                    else:
+                        fields.pop("display_name")
                 account.update(fields)
                 account["updated_at"] = _now()
                 _write_raw(data)

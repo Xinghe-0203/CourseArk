@@ -149,7 +149,7 @@ class ControlState:
 
 _LEVELS = {"debug": 10, "info": 20, "success": 25, "warning": 30, "error": 40, "critical": 50}
 # 这三类结果仅在私有进程管道传递，不允许落入诊断文件或广播给浏览器。
-_PRIVATE_RESULTS = frozenset({"session_result", "sync_result", "catalog_result"})
+_PRIVATE_RESULTS = frozenset({"session_result", "sync_roster", "sync_identity", "sync_result", "catalog_result"})
 
 
 class EventSink:
