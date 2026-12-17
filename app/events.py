@@ -5,6 +5,7 @@ SSE 事件总线
 - 每个订阅者一个队列，写满时丢弃最旧事件，绝不阻塞 Worker 事件读取线程
 """
 
+from collections import deque
 import queue
 import threading
 import time
@@ -16,15 +17,12 @@ QUEUE_SIZE = 1000
 class EventHub:
     def __init__(self, capacity: int = RING_CAPACITY):
         self._lock = threading.Lock()
-        self._ring = []
-        self._capacity = capacity
+        self._ring = deque(maxlen=capacity)
         self._subscribers = set()
 
     def publish(self, record: dict):
         with self._lock:
             self._ring.append(record)
-            if len(self._ring) > self._capacity:
-                self._ring = self._ring[-self._capacity:]
             subscribers = list(self._subscribers)
         for subscriber in subscribers:
             try:

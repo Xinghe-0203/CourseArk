@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { FileUp, Loader2, RefreshCw, UploadCloud } from "lucide-vue-next";
 import { api, describeError } from "../../api";
 import { toast } from "../../services/toast";
@@ -10,7 +10,7 @@ import type { BankImportResult, BankPreview, BankSourceInfo } from "../../types"
 const emit = defineEmits<{ (e: "close"): void }>();
 
 type Tab = "source" | "file" | "content";
-const tab = ref<Tab>("source");
+const tab = ref<Tab>("file");
 const overwrite = ref(false);
 const sourceInfo = ref<BankSourceInfo | null>(null);
 const loading = ref(false);
@@ -23,6 +23,12 @@ const content = ref("");
 const format = ref<"json" | "csv">("json");
 
 const busy = computed(() => loading.value);
+const canPreview = computed(() => {
+  if (busy.value) return false;
+  if (tab.value === "source") return sourceInfo.value?.exists && !sourceInfo.value.error;
+  if (tab.value === "file") return files.value.length > 0;
+  return Boolean(content.value.trim());
+});
 
 function reset() {
   preview.value = null;
@@ -30,13 +36,20 @@ function reset() {
   error.value = "";
 }
 
-onMounted(async () => {
+watch([content, format, overwrite], reset, { flush: "sync" });
+watch(tab, async (value, _old, onCleanup) => {
+  reset();
+  if (value !== "source") return;
+  let current = true;
+  onCleanup(() => { current = false; });
+  sourceInfo.value = null;
   try {
-    sourceInfo.value = await api.bank.source();
+    const info = await api.bank.source();
+    if (current) sourceInfo.value = info;
   } catch (exc) {
-    error.value = describeError(exc);
+    if (current) error.value = describeError(exc);
   }
-});
+}, { flush: "sync" });
 
 function pickFiles(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -45,6 +58,7 @@ function pickFiles(event: Event) {
 }
 
 async function run(previewOnly: boolean) {
+  if (!canPreview.value || (!previewOnly && !preview.value?.parsed)) return;
   reset();
   loading.value = true;
   try {
@@ -75,7 +89,11 @@ async function run(previewOnly: boolean) {
     if (previewOnly) preview.value = data as BankPreview;
     else {
       result.value = data as BankImportResult;
-      toast.success(`导入完成：新增 ${result.value.imported || 0} 题，覆盖 ${result.value.updated || 0} 题`);
+      if (result.value.error_count) {
+        toast.warning("部分记录未导入", { detail: result.value.errors[0] });
+      } else {
+        toast.success(`导入完成，新增 ${result.value.imported} 题，覆盖 ${result.value.updated} 题`);
+      }
     }
   } catch (exc) {
     error.value = describeError(exc);
@@ -86,17 +104,17 @@ async function run(previewOnly: boolean) {
 </script>
 
 <template>
-  <ModalShell title="导入题库" subtitle="导入本机题库文件；重复题目按题干哈希去重" size="wide" @close="emit('close')">
+  <ModalShell title="导入题库" subtitle="导入前可预览数量，按题干和选项去重" size="wide" @close="emit('close')">
     <div class="stack">
       <div class="tabs" role="tablist">
-        <button role="tab" :aria-selected="tab === 'source'" :class="{ on: tab === 'source' }" @click="tab = 'source'; reset()">从源 CLI 题库导入</button>
-        <button role="tab" :aria-selected="tab === 'file'" :class="{ on: tab === 'file' }" @click="tab = 'file'; reset()">上传 .db 文件</button>
-        <button role="tab" :aria-selected="tab === 'content'" :class="{ on: tab === 'content' }" @click="tab = 'content'; reset()">粘贴 JSON / CSV</button>
+        <button role="tab" :disabled="busy" :aria-selected="tab === 'file'" :class="{ on: tab === 'file' }" @click="tab = 'file'">上传 .db 文件</button>
+        <button role="tab" :disabled="busy" :aria-selected="tab === 'content'" :class="{ on: tab === 'content' }" @click="tab = 'content'">粘贴 JSON / CSV</button>
+        <button role="tab" :disabled="busy" :aria-selected="tab === 'source'" :class="{ on: tab === 'source' }" @click="tab = 'source'">迁移旧版题库</button>
       </div>
 
       <div v-if="tab === 'source'" class="stack">
         <Callout v-if="sourceInfo && !sourceInfo.exists" level="info">
-          没有找到源 CLI 的题库文件（{{ sourceInfo.path }}）。可以改用上传或粘贴导入。
+          未找到旧版题库（{{ sourceInfo.path }}）。可以上传文件或粘贴内容。
         </Callout>
         <Callout v-else-if="sourceInfo?.error" level="error" title="源题库读取失败">
           {{ sourceInfo.error }}
@@ -120,9 +138,9 @@ async function run(previewOnly: boolean) {
           <FileUp :size="20" />
           <b>选择题库文件</b>
           <span class="small muted">
-            建议同时选中 .db、.db-wal、.db-shm 三个文件（CLI 未正常退出时，题目可能在 -wal 里）
+            选择一个数据库文件。如有同名的 -wal 文件，请一并选中以包含最近写入的题目。
           </span>
-          <input type="file" accept=".db,.sqlite" multiple class="sr-only" @change="pickFiles" />
+          <input type="file" accept=".db,.db-wal,.db-shm,.sqlite,.sqlite-wal,.sqlite-shm" :disabled="busy" multiple class="sr-only" @change="pickFiles" />
         </label>
         <div v-if="files.length" class="row wrap small">
           <span v-for="file in files" :key="file.name" class="chip">{{ file.name }}</span>
@@ -132,7 +150,7 @@ async function run(previewOnly: boolean) {
       <div v-else class="stack">
         <div class="field">
           <label for="bank-format">内容格式</label>
-          <select id="bank-format" v-model="format" class="select" style="width: 190px">
+          <select id="bank-format" v-model="format" :disabled="busy" class="select" style="width: 190px">
             <option value="json">JSON（数组或 {items:[...]}）</option>
             <option value="csv">CSV（带 question_text / answer 表头）</option>
           </select>
@@ -142,6 +160,7 @@ async function run(previewOnly: boolean) {
           <textarea
             id="bank-content"
             v-model="content"
+            :disabled="busy"
             class="textarea"
             rows="10"
             placeholder='[{"question_text": "题干", "answer": "B", "question_type": "单选题", "options": ["A. ...", "B. ..."]}]'
@@ -150,7 +169,7 @@ async function run(previewOnly: boolean) {
       </div>
 
       <label class="switch">
-        <input v-model="overwrite" type="checkbox" />
+        <input v-model="overwrite" :disabled="busy" type="checkbox" />
         <span class="track" />
         <span>
           <span class="switch-label">覆盖同题目的已有答案</span>
@@ -176,9 +195,10 @@ async function run(previewOnly: boolean) {
         </ul>
       </div>
 
-      <div v-if="result" class="callout success">
+      <div v-if="result" class="callout" :class="result.error_count ? 'warning' : 'success'">
         <div>
-          <b>导入完成</b>
+          <b>{{ result.error_count ? (result.imported || result.updated ? "部分记录未导入" : "导入未完成") : "导入完成" }}</b>
+          <div v-for="(line, index) in result.errors.slice(0, 5)" :key="index" class="small">{{ line }}</div>
           <div class="small">
             新增 {{ result.imported || 0 }} 题 · 覆盖 {{ result.updated || 0 }} 题 · 跳过
             {{ result.skipped || 0 }} 题
@@ -191,14 +211,14 @@ async function run(previewOnly: boolean) {
     <template #footer>
       <div class="row between w-100">
         <span class="tiny muted">
-          {{ preview ? "已预览；点「确认导入」写入本机题库。" : "先点「预览」确认数量，再点「确认导入」写入。" }}
+          {{ preview?.parsed ? "请核对新增和重复数量后确认导入。" : "先点「预览」检查可导入的题目。" }}
         </span>
         <div class="row">
           <button class="btn secondary" @click="emit('close')">关闭</button>
-          <button class="btn secondary" :disabled="busy" @click="run(true)">
+          <button class="btn secondary" :disabled="!canPreview" @click="run(true)">
             <RefreshCw :size="13" :class="{ spin: loading }" />预览
           </button>
-          <button class="btn primary" :disabled="busy || !preview" @click="run(false)">
+          <button class="btn primary" :disabled="busy || !preview?.parsed" @click="run(false)">
             <Loader2 v-if="loading" :size="13" class="spin" />
             <UploadCloud v-else :size="14" />
             {{ loading ? "导入中…" : "确认导入" }}

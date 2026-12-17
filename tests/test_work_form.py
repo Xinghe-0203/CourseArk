@@ -1,20 +1,12 @@
-"""新版作业页面解析与提交报文构造（cli_copy.core.work_form）的单元测试。
+"""新版作业页面解析与提交报文构造（courseark.content.work_form）的单元测试。
 
 页面结构全部为合成 HTML，参数名与真实页面一致但不含任何真实课程/账号数据。
 """
 
-import sys
-import os
 
 import pytest
 
-WEBUI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLI_COPY = os.path.join(WEBUI_ROOT, "cli_copy")
-for path in (WEBUI_ROOT, CLI_COPY):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-from core import work_form  # noqa: E402
+from courseark.content import work_form
 
 
 PAGE = """

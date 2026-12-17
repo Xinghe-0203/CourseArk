@@ -1,29 +1,19 @@
 """总览聚合路由。"""
 
-import json
 import os
 import time
 
 from fastapi import APIRouter
 
+from courseark.platform.cooldown import STATE_FILE, read_state
+
 from .. import accounts, question_bank_manager, settings
 from .. import main
+from ..task_model import actionable_filters
 
 router = APIRouter()
 
 _ACTIVE = "running,starting,logging_in,loading_courses,pausing,stopping"
-# 连续反爬达到这个次数后，平台要求的是人工验证（与 cli_copy 的阈值一致，仅用于展示）
-_MANUAL_VERIFY_THRESHOLD = 3
-
-
-def _antispider_state() -> dict:
-    try:
-        with open(os.path.join(main.paths.DATA_DIR, "antispider_state.json"), "r",
-                  encoding="utf-8") as handle:
-            data = json.load(handle)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
 
 
 def _attention(db, account_summary: dict) -> list:
@@ -63,27 +53,16 @@ def _attention(db, account_summary: dict) -> list:
                 "遇到答题缓存里没有的题目时将无法作答",
                 "配置 AI 服务", {"name": "settings", "section": "ai"})
 
-    state = _antispider_state()
-    if int(state.get("streak") or 0) >= _MANUAL_VERIFY_THRESHOLD:
-        add("antispider", "error", "学习通正在要求人机验证，任务开始后会立即停下",
-            f"已连续 {int(state.get('streak') or 0)} 次被要求验证。本程序不绕过人机验证。",
-            "请先在手机或网页版学习通里手动完成验证，再重新执行任务", None)
+    state = read_state(os.path.join(main.paths.DATA_DIR, STATE_FILE))
+    if state and state.needs_verification:
+        add("antispider", "error", "学习通连续限制访问，请检查账号与安全验证",
+            f"已连续 {state.streak} 次访问受限。本程序不绕过人机验证。",
+            "请先在学习通核对账号和课程权限，按平台提示完成验证后再试", None)
 
-    # 失败/中断且还没有重新执行的任务：同一门课（账号 + 课程 + 班级 + 功能）已有在途任务、
-    # 或用户点过「不再提醒」的，都不再催
-    dismissed = {str(value) for value in (settings.resolve("ui.dismissed_resume_tasks", []) or [])}
-    broken = [row for row in db.list_tasks({"status": "failed,interrupted"}, limit=200)
-              if row["id"] not in dismissed]
-
-    def key_of(row):
-        return (row["account_id"], row.get("course_id"), row.get("class_id"), row.get("feature"))
-
-    handled = {key_of(row) for row in db.list_tasks(
-        {"status": _ACTIVE + ",paused,pending"}, limit=500)}
-    unhandled = {key_of(row) for row in broken} - handled
+    unhandled = db.actionable_course_count(actionable_filters(reminders=True))
     if unhandled:
         add("task_failed", "warning",
-            f"{len(unhandled)} 门课程的任务失败或中断后还没有重新执行",
+            f"{unhandled} 门课程的任务失败或中断后还没有重新执行",
             "可以直接重新执行（沿用原参数），或查看原因后再决定",
             "查看并处理", {"name": "tasks", "tab": "issues"})
 
@@ -119,14 +98,14 @@ def overview(level: str = "all"):
     account_summary = accounts.summary()
     # 队列项直接用任务视图（与任务列表同一形状）：未完成单元数、排队位次、批次备注
     # 各走一次批量预取，不随任务数增长
-    queue_rows = active + paused + pending
+    queue_rows = (active + paused + pending)[:60]
     precomputed = main._unfinished_units_batch(queue_rows)
     batch = main._batch_info(queue_rows)
-    items = [main._task_view(row, precomputed, batch) for row in queue_rows[:60]]
-    for row, item in zip(queue_rows[:60], items):
-        # 运行中快照只给非终态任务（通常 ≤ 并发上限），总览页据此显示「当前在做什么/预计剩余」
+    items = [main._task_view(row, precomputed, batch) for row in queue_rows]
+    live = main._live_views(queue_rows)
+    for item in items:
         if item["status"] in main.LIVE_STATUSES:
-            item["live"] = main._live_view(row)
+            item["live"] = live.get(item["id"])
     return {
         "accounts": account_summary,
         "tasks": {

@@ -49,7 +49,6 @@ def main():
     print("  CourseArk 本机控制台")
     print(f"  访问地址: {local_url}")
     print(f"  数据目录: {paths.DATA_DIR}")
-    print(f"  源 CLI 目录（只读）: {paths.SOURCE_CLI_DIR}")
     print("  仅限本机访问：服务只监听回环地址，局域网设备无法连接")
     print("=" * 62)
 

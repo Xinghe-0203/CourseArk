@@ -111,7 +111,7 @@ def test_completed_lists_terminal_tasks_with_detail(app_client):
     assert item["outcome"]["status"] == "succeeded"
     assert item["exam"]["exam_id"] == "11021171"
     assert item["exam"]["title"] == "vue3第一章测试题"
-    assert item["exam"]["url"].endswith("enc=1")
+    assert item["exam"]["url"].endswith("enc=[已隐藏]")
 
 
 def test_completed_filters_by_feature_and_account(app_client):

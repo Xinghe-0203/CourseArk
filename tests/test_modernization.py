@@ -5,11 +5,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def config_isolation(monkeypatch, tmp_path):
-    from core.config import Config
     from app.task_manager import TaskManager
     monkeypatch.setattr(TaskManager, 'start', lambda self: None)
     monkeypatch.setenv('AUTOCXWEBUI_DATA_DIR', str(tmp_path))
-    monkeypatch.setattr(Config, '_data', Config._default_config())
 
 
 def test_work_progress_is_deduplicated_and_not_last_video_percent():
@@ -34,13 +32,13 @@ def test_discovery_and_failed_units_never_claim_complete():
 
 
 def test_attachment_json_is_found_in_any_script_and_nested_strings():
-    from core.chapter_parser import parse_cards
+    from courseark.platform.chapters import parse_cards
     html = '<script>analytics()</script><script>var mArg={"attachments":[{"property":{"name":"a }catch b"},"job":true}],"defaults":{}}; after();</script>'
     assert parse_cards(html)[0]['attachments'][0]['property']['name'] == 'a }catch b'
 
 
 def test_font_decode_is_scoped_and_handles_entities_and_tails(monkeypatch):
-    from core.font_decoder import FontDecoder
+    from courseark.content.font_decoder import FontDecoder
     from lxml import etree
     decoder = FontDecoder()
     monkeypatch.setattr(decoder, 'extract_font_data', lambda _: b'font')
@@ -52,21 +50,21 @@ def test_font_decode_is_scoped_and_handles_entities_and_tails(monkeypatch):
 
 
 def test_instant_video_uses_silent_realtime_fallback(monkeypatch):
-    from functions.deal_video import DealVideo
+    from courseark.execution.video import VideoBatch
     video = Mock(name='video')
     video.name = '测试视频'
     video.do_finish.return_value = False
     log = Mock()
     fallback = Mock(return_value=True)
-    monkeypatch.setattr(DealVideo, 'run_video', fallback)
-    result = DealVideo(Mock(), Mock(), log).batch_run_videos([{'video': video, 'mode': 'instant'}], 1)
+    monkeypatch.setattr(VideoBatch, 'run_video', fallback)
+    result = VideoBatch(Mock(), Mock(), log).batch_run_videos([{'video': video, 'mode': 'instant'}], 1)
     assert result['success'] == 1 and result['failed'] == 0
     fallback.assert_called_once()
     log.error.assert_not_called()
 
 
 def test_reasoning_letters_are_not_guessed_as_answers():
-    from core.answer_validation import normalize_answer
+    from courseark.content.answer_validation import normalize_answer
     assert normalize_answer('单选题', 'B because A is incorrect', ['A.甲', 'B.乙']) == ''
     assert normalize_answer('多选题', '答案：A、B', ['A.甲', 'B.乙']) == 'AB'
     assert normalize_answer('单选题', 'D', ['A.甲', 'B.乙']) == ''
@@ -74,7 +72,7 @@ def test_reasoning_letters_are_not_guessed_as_answers():
 
 
 def test_nested_secret_nodes_are_decoded_once(monkeypatch):
-    from core.font_decoder import FontDecoder
+    from courseark.content.font_decoder import FontDecoder
     from lxml import etree
     decoder = FontDecoder()
     monkeypatch.setattr(decoder, 'extract_font_data', lambda _: b'font')
@@ -84,26 +82,26 @@ def test_nested_secret_nodes_are_decoded_once(monkeypatch):
 
 
 def test_stop_signal_is_not_swallowed_by_media():
-    from core import runtime
-    from functions.deal_video import DealVideo
+    from courseark import runtime
+    from courseark.execution.video import VideoBatch
     video = Mock()
     video.get_status.side_effect = runtime.StopRequested('stop')
     import pytest
     with pytest.raises(runtime.StopRequested):
-        DealVideo.run_video(video, Mock(), Mock())
+        VideoBatch.run_video(video, Mock(), Mock())
 
 
 def test_instant_exception_still_reaches_realtime(monkeypatch):
-    from functions.deal_video import DealVideo
+    from courseark.execution.video import VideoBatch
     video = Mock(); video.name = '视频';video.do_finish.side_effect = RuntimeError('network')
     fallback = Mock(return_value=True)
-    monkeypatch.setattr(DealVideo, 'run_video', fallback)
-    result = DealVideo(Mock(), Mock(), Mock()).batch_run_videos([{'video': video, 'mode': 'instant'}], 1)
+    monkeypatch.setattr(VideoBatch, 'run_video', fallback)
+    result = VideoBatch(Mock(), Mock(), Mock()).batch_run_videos([{'video': video, 'mode': 'instant'}], 1)
     assert result['success'] == 1
 
 
 def test_submission_acceptance_is_strict():
-    from core.answer_validation import accepted_response
+    from courseark.content.answer_validation import accepted_response
     assert accepted_response({'status': True})
     assert accepted_response({'status': 'true'})
     assert not accepted_response({'status': 'false'})
@@ -111,20 +109,20 @@ def test_submission_acceptance_is_strict():
 
 
 def test_multi_answer_text_does_not_drop_selections():
-    from core.answer_validation import normalize_answer
+    from courseark.content.answer_validation import normalize_answer
     assert normalize_answer('多选题', '甲#乙', ['A.甲', 'B.乙']) == 'AB'
     assert normalize_answer('单选题', 'Apple', ['A. Banana', 'B. Apple']) == 'B'
 
 
 def test_unresolved_root_font_blocks_question():
-    from functions.deal_exam import DealExam
+    from courseark.content.questions import parse_single_question
     from lxml import etree
     element = etree.HTML('<div class="TiMu" data-font-unresolved="true"><div class="Zy_TItle">乱码题目</div><input name="answertype12345"/></div>').xpath('//div[@class="TiMu"]')[0]
-    assert DealExam.__new__(DealExam)._parse_single_question(element)['unreadable']
+    assert parse_single_question(element)['unreadable']
 
 
 def test_bitmap_reference_and_ambiguous_match():
-    from core.font_bitmap import reference_table, match
+    from courseark.content.font_bitmap import reference_table, match
     table = reference_table()
     assert len(table[0]) == 7027
     assert match(0, 0, ([ord('甲'), ord('乙')], [0, 0], [0, 0], 30)) is None
@@ -132,18 +130,18 @@ def test_bitmap_reference_and_ambiguous_match():
 
 
 def test_progress_api_failure_is_not_empty_course(monkeypatch):
-    from models.course import Course
-    from core.exceptions import RequestException
+    from courseark.platform.course import Course
+    from courseark.errors import RequestException
     course = Course.__new__(Course)
     course.class_id, course.course_id, course.cpi, course.headers, course._jobEnc = 'c', 'k', 'p', {}, 'enc'
-    monkeypatch.setattr('models.course.doGet', lambda **kwargs: '<html>login required</html>')
+    monkeypatch.setattr('courseark.platform.course.doGet', lambda **kwargs: '<html>login required</html>')
     with pytest.raises(RequestException):
         course.get_progress_data()
 
 
 def test_video_progress_reads_all_pages(monkeypatch):
     import json
-    from models.course import Course
+    from courseark.platform.course import Course
     course = Course.__new__(Course)
     course.class_id, course.course_id, course.cpi, course.headers, course._jobEnc = 'c', 'k', 'p', {}, 'enc'
     calls = []
@@ -151,27 +149,27 @@ def test_video_progress_reads_all_pages(monkeypatch):
         calls.append(kwargs['url'])
         result = list(range(16)) if 'page=1&' in kwargs['url'] else [16]
         return json.dumps({'data': {'results': result, 'total': 17, 'totalPage': 2}})
-    monkeypatch.setattr('models.course.doGet', get)
+    monkeypatch.setattr('courseark.platform.course.doGet', get)
     assert course.get_progress_data() == list(range(17))
     assert len(calls) == 2
 
 
 def test_unavailable_homework_list_is_not_no_homework(monkeypatch):
-    from models.course import Course
-    from core.exceptions import RequestException
+    from courseark.platform.course import Course
+    from courseark.errors import RequestException
     course = Course.__new__(Course)
     course.class_id, course.course_id, course.cpi, course.headers = 'c', 'k', 'p', {}
     monkeypatch.setattr(course, '_get_work_enc_params', lambda: {})
-    monkeypatch.setattr('models.course.doGet', Mock(side_effect=TimeoutError('network')))
+    monkeypatch.setattr('courseark.platform.course.doGet', Mock(side_effect=TimeoutError('network')))
     with pytest.raises(RequestException):
         course.get_work_list()
 
 
 def test_login_html_is_not_empty_chapters(monkeypatch):
-    from models.course import Course
-    from core.exceptions import RequestException
+    from courseark.platform.course import Course
+    from courseark.errors import RequestException
     course = Course('k', 'c', '', '课程', '', 'p', {})
-    monkeypatch.setattr('models.course.doGet', lambda **kwargs: '<html>login required</html>')
+    monkeypatch.setattr('courseark.platform.course.doGet', lambda **kwargs: '<html>login required</html>')
     with pytest.raises(RequestException):
         course.get_chapter()
 
@@ -280,16 +278,16 @@ def test_account_bulk_pause_resume_and_invalid_commands(app_client):
 
 
 def test_homework_fetch_failure_and_empty_result_finish_work_units(monkeypatch):
-    from functions.deal_homework import DealHomework
+    from courseark.execution.homework import HomeworkTasks
     course = Mock(course_name='测试课程', if_open=True)
     course.get_work_list.return_value = [{'work_id':'1','title':'网络异常作业'}, {'work_id':'2','title':'未读取作业'}]
     exam = Mock()
     exam.answer_independent_work.side_effect = [TimeoutError('network'), {}]
-    monkeypatch.setattr('functions.deal_homework.DealExam', lambda *args: exam)
+    monkeypatch.setattr('courseark.execution.homework.WorkService', lambda *args: exam)
     events = []
-    monkeypatch.setattr('core.runtime.emit', lambda event, *args, **kwargs: events.append((event, kwargs.get('payload', {}))))
+    monkeypatch.setattr('courseark.runtime.emit', lambda event, *args, **kwargs: events.append((event, kwargs.get('payload', {}))))
     ui = Mock()
-    DealHomework(Mock(), course, Mock(), ui).do_finish()
+    HomeworkTasks(Mock(), course, Mock(), ui).do_finish()
     results = [p for event,p in events if event == 'work_result']
     assert len(results) == 2 and all(p['status'] == 'failed' for p in results)
     assert {p['id'] for p in results} == {'homework:1','homework:2'}
@@ -297,7 +295,7 @@ def test_homework_fetch_failure_and_empty_result_finish_work_units(monkeypatch):
 
 
 def test_chapter_double_quotes_and_multiple_classes_are_parsed():
-    from models.course import Course
+    from courseark.platform.course import Course
     from lxml import etree
     course = Course('k', 'c', '', '课程', '', 'p', {})
     course._child_chapter_list = []
@@ -309,43 +307,42 @@ def test_chapter_double_quotes_and_multiple_classes_are_parsed():
 
 
 def test_unconfirmed_video_at_end_replays_in_real_time(monkeypatch):
-    from functions.deal_video import DealVideo
-    from core.config import Config
-    Config.set('video.random_progress', False)
+    from courseark.execution.video import VideoBatch
+    from courseark.context import current
+    current().settings["video"]["random_progress"] = False
     video=Mock();video.name='未确认的视频';video.attachment={'playTime':120000,'isPassed':False}
     video.get_status.return_value={'duration':120,'dtoken':'test-token'}
     video.get_url.side_effect=lambda playing,*args: str(playing)
     clock=[0.0];calls=[]
-    monkeypatch.setattr('functions.deal_video.time.monotonic',lambda:clock[0])
-    monkeypatch.setattr('core.runtime.sleep',lambda delay:clock.__setitem__(0,clock[0]+delay))
+    monkeypatch.setattr('courseark.runtime.sleep',lambda delay:clock.__setitem__(0,clock[0]+delay))
     def report(url,*args):
         calls.append((int(url),clock[0]))
         return '{"isPassed":true}' if clock[0]>=120 else '{"isPassed":false}'
-    monkeypatch.setattr('functions.deal_video._doGet_with_retry',report)
-    assert DealVideo.run_video(video,Mock(headers={}),Mock())
+    monkeypatch.setattr('courseark.execution.video._report_once',report)
+    assert VideoBatch.run_video(video,Mock(headers={}),Mock())
     assert calls[0][0]==0 and calls[-1][1]>=120
 
 
 def test_realtime_end_waits_for_delayed_confirmation(monkeypatch):
-    from functions.deal_video import DealVideo
-    from core.config import Config
-    Config.set('video.random_progress',False)
+    from courseark.execution.video import VideoBatch
+    from courseark.context import current
+    current().settings["video"]["random_progress"] = False
     video=Mock();video.name='延迟确认';video.attachment={}
     video.get_status.return_value={'duration':30,'dtoken':'t'}
     video.get_url.return_value='test://video'
-    monkeypatch.setattr('core.runtime.sleep',Mock())
-    monkeypatch.setattr('functions.deal_video._doGet_with_retry',Mock(side_effect=['{}','{"isPassed":false}','{"isPassed":true}']))
-    assert DealVideo.run_video(video,Mock(headers={}),Mock())
+    monkeypatch.setattr('courseark.runtime.sleep',Mock())
+    monkeypatch.setattr('courseark.execution.video._report_once',Mock(side_effect=['{}','{"isPassed":false}','{"isPassed":true}']))
+    assert VideoBatch.run_video(video,Mock(headers={}),Mock())
 
 
 def test_video_final_failure_is_a_specific_page_notice(monkeypatch):
-    from functions.deal_video import DealVideo
+    from courseark.execution.video import VideoBatch
     video=Mock();video.name='视频';video.last_error='视频完整播放后，平台尚未确认任务点完成'
     video.do_finish.return_value=False
-    monkeypatch.setattr(DealVideo,'run_video',Mock(return_value=False))
-    emit=Mock();monkeypatch.setattr('core.runtime.emit',emit)
+    monkeypatch.setattr(VideoBatch,'run_video',Mock(return_value=False))
+    emit=Mock();monkeypatch.setattr('courseark.runtime.emit',emit)
     log=Mock()
-    assert DealVideo(Mock(),Mock(),log).batch_run_videos([{'video':video,'mode':'hybrid'}],1)['failed']==1
+    assert VideoBatch(Mock(),Mock(),log).batch_run_videos([{'video':video,'mode':'hybrid'}],1)['failed']==1
     result=[c for c in emit.call_args_list if c.args[0]=='work_result'][0]
     assert result.kwargs['level']=='warning'
     assert '平台尚未确认' in result.args[1]
@@ -354,8 +351,8 @@ def test_video_final_failure_is_a_specific_page_notice(monkeypatch):
 
 def test_instant_probe_diagnostics_are_absent_from_both_logs(monkeypatch,tmp_path):
     import io
-    from core import runtime
-    from functions.deal_video import DealVideo
+    from courseark import runtime
+    from courseark.execution.video import VideoBatch
     from worker.runner import setup_logging
     from loguru import logger
     stream = io.StringIO()
@@ -367,9 +364,9 @@ def test_instant_probe_diagnostics_are_absent_from_both_logs(monkeypatch,tmp_pat
     def probe():
         logger.error('instant-probe-declined');logger.debug('instant-probe-response');return False
     video.do_finish.side_effect=probe
-    monkeypatch.setattr(DealVideo,'run_video',Mock(return_value=True))
+    monkeypatch.setattr(VideoBatch,'run_video',Mock(return_value=True))
     try:
-        DealVideo(Mock(),Mock(),logger).batch_run_videos([{'video':video,'mode':'instant'}],1)
+        VideoBatch(Mock(),Mock(),logger).batch_run_videos([{'video':video,'mode':'instant'}],1)
         assert 'instant-probe' not in stream.getvalue()
         assert 'instant-probe' not in log_path.read_text(encoding='utf-8')
     finally:
@@ -383,16 +380,16 @@ def test_event_categories_identify_video_and_random_answers():
 
 
 def test_video_final_confirmation_is_bounded_and_preserves_partial_resume(monkeypatch):
-    from functions.deal_video import DealVideo, FINAL_CONFIRM_DELAYS
-    from core.config import Config
-    Config.set('video.random_progress', False)
+    from courseark.execution.video import VideoBatch, FINAL_CONFIRM_DELAYS
+    from courseark.context import current
+    current().settings["video"]["random_progress"] = False
     video = Mock(); video.name = '货物保险'; video.attachment = {'playTime': 60000}
     video.get_status.return_value = {'duration': 120, 'dtoken': 'test-only'}
     video.get_url.return_value = 'test://video'
-    sleeps = Mock(); monkeypatch.setattr('core.runtime.sleep', sleeps)
+    sleeps = Mock(); monkeypatch.setattr('courseark.runtime.sleep', sleeps)
     report = Mock(return_value='{"isPassed":false,"videoTimeLimit":false,"hasJobLimit":false}')
-    monkeypatch.setattr('functions.deal_video._doGet_with_retry', report)
-    assert not DealVideo.run_video(video, Mock(headers={}), Mock())
+    monkeypatch.setattr('courseark.execution.video._report_once', report)
+    assert not VideoBatch.run_video(video, Mock(headers={}), Mock())
     assert video.get_url.call_args_list[0].args[0] == 60
     assert report.call_count == 2 + len(FINAL_CONFIRM_DELAYS)
     assert '平台尚未确认' in video.last_error
@@ -400,7 +397,7 @@ def test_video_final_confirmation_is_bounded_and_preserves_partial_resume(monkey
 
 
 def test_control_sleep_excludes_time_spent_paused(monkeypatch, tmp_path):
-    from core.runtime import ControlState
+    from courseark.runtime import ControlState
     clock = [0.0]; waits = []; checked = [False]
     control = ControlState(str(tmp_path / 'absent-control.json'))
     def check():
@@ -410,17 +407,17 @@ def test_control_sleep_excludes_time_spent_paused(monkeypatch, tmp_path):
     def sleep(seconds):
         waits.append(seconds); clock[0] += seconds
     monkeypatch.setattr(control, 'check', check)
-    monkeypatch.setattr('core.runtime.time.monotonic', lambda: clock[0])
-    monkeypatch.setattr('core.runtime.time.sleep', sleep)
+    monkeypatch.setattr('courseark.runtime.time.monotonic', lambda: clock[0])
+    monkeypatch.setattr('courseark.runtime.time.sleep', sleep)
     control.sleep(1)
     assert sum(waits) == pytest.approx(1)
     assert clock[0] == pytest.approx(121)
 
 
 def test_video_pause_does_not_skip_remaining_playback(monkeypatch):
-    from functions.deal_video import DealVideo
-    from core.config import Config
-    Config.set('video.random_progress', False)
+    from courseark.execution.video import VideoBatch
+    from courseark.context import current
+    current().settings["video"]["random_progress"] = False
     video = Mock(); video.name = '暂停恢复'; video.attachment = {}
     video.get_status.return_value = {'duration': 120, 'dtoken': 'test-only'}
     video.get_url.side_effect = lambda playing, *args: str(playing)
@@ -431,10 +428,9 @@ def test_video_pause_does_not_skip_remaining_playback(monkeypatch):
     def report(url, *args):
         reports.append((int(url), clock[0]))
         return '{"isPassed":true}' if int(url) == 120 else '{}'
-    monkeypatch.setattr('functions.deal_video.time.monotonic', lambda: clock[0])
-    monkeypatch.setattr('core.runtime.sleep', sleep)
-    monkeypatch.setattr('functions.deal_video._doGet_with_retry', report)
-    assert DealVideo.run_video(video, Mock(headers={}), Mock())
+    monkeypatch.setattr('courseark.runtime.sleep', sleep)
+    monkeypatch.setattr('courseark.execution.video._report_once', report)
+    assert VideoBatch.run_video(video, Mock(headers={}), Mock())
     assert sum(waits) >= 120
     assert reports[-1] == (120, 240)
 
@@ -447,7 +443,7 @@ def test_task_log_redacts_credentials_in_worker_and_historical_download(app_clie
     token = "test-playback-token"
     raw = f"POST https://example.invalid/report?dtoken={token}&playingTime=60 data: {{'password': '{secret}', 'username': 'test-user'}}"
     import io
-    from core import runtime
+    from courseark import runtime
     stream = io.StringIO()
     log_path = tmp_path / 'redaction.log'
     # T11：默认 INFO 级别下 DEBUG 不出 sink；脱敏逻辑与级别无关，用 DEBUG 行验证
@@ -474,7 +470,7 @@ def test_task_log_redacts_credentials_in_worker_and_historical_download(app_clie
 def test_video_url_path_and_structured_failure_are_redacted(app_client):
     import json
     from app import main
-    from app.log_redaction import redact
+    from courseark.redaction import redact
     token = 'synthetic-path-token'
     raw = f'GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/cpi/{token}?playingTime=60&enc=synthetic-signature password=synthetic-password'
     assert token not in redact(raw)
@@ -496,43 +492,40 @@ def test_video_url_path_and_structured_failure_are_redacted(app_client):
 
 
 def test_plain_questions_with_font_css_class_are_not_blocked():
-    from core.font_decoder import FontDecoder
-    from functions.deal_exam import DealExam
+    from courseark.content.font_decoder import FontDecoder
+    from courseark.content.questions import parse_single_question
     from lxml import etree
     html = '<div class="TiMu font-cxsecret"><div class="Zy_TItle">【判断】Flash可以制作动画</div><input name="answertype12345"/></div>'
     decoded = FontDecoder().decode_page(html)
-    question = DealExam.__new__(DealExam)._parse_single_question(etree.HTML(decoded).xpath('//div[contains(@class,"TiMu")]')[0])
+    question = parse_single_question(etree.HTML(decoded).xpath('//div[contains(@class,"TiMu")]')[0])
     assert question and not question['unreadable']
     assert 'Flash可以制作动画' in question['question_text']
 
 
 def test_missing_encryption_font_still_blocks_question():
-    from core.font_decoder import FontDecoder
-    from functions.deal_exam import DealExam
+    from courseark.content.font_decoder import FontDecoder
+    from courseark.content.questions import parse_single_question
     from lxml import etree
     html = '<style id="cxSecretStyle">@font-face{font-family:font-cxsecret;src:url(/missing.ttf)}</style><div class="TiMu font-cxsecret"><div class="Zy_TItle">【判断】未解码文字</div><input name="answertype12345"/></div>'
     decoded = FontDecoder().decode_page(html)
     node = etree.HTML(decoded).xpath('//div[contains(@class,"TiMu")]')[0]
     assert node.get('data-font-unresolved') == 'true'
-    assert DealExam.__new__(DealExam)._parse_single_question(node)['unreadable']
+    assert parse_single_question(node)['unreadable']
 
 
 def test_font_data_supports_wrapped_base64_and_secret_style_alias():
-    from core.font_decoder import FontDecoder
+    from courseark.content.font_decoder import FontDecoder
     html = '<style id="cxSecretStyle">@font-face{font-family:cxsecret;src:url("data:font/ttf;base64,dGVz\n dA==")}</style>'
     assert FontDecoder().extract_font_data(html) == b'test'
 
 
 def test_question_fetch_uses_ajax_headers_and_plain_font_template(monkeypatch):
-    from functions.deal_exam import DealExam
-    from core.font_decoder import FontDecoder
-    exam = DealExam.__new__(DealExam)
-    exam.headers = {'User-Agent': 'test-agent'}
-    exam.course_id = 'course-test'
-    exam.font_decoder = FontDecoder()
+    from courseark.platform.works import WorkPages
+    from courseark.content.font_decoder import FontDecoder
+    exam = WorkPages('course-test', 'class-test', '', {'User-Agent': 'test-agent'}, FontDecoder())
     html = '<form><div class="TiMu font-cxsecret"><div class="Zy_TItle">【判断】Flash可以制作动画</div><input name="answertype12345"/></div></form>'
-    fetch = Mock(return_value=html); monkeypatch.setattr('functions.deal_exam.doGet', fetch)
-    questions, hidden, form = exam._try_fetch_questions_via_api({'workId': 'work-test', 'courseid': 'course-test', 'clazzId': 'class-test'})
+    fetch = Mock(return_value=html); monkeypatch.setattr('courseark.platform.works.doGet', fetch)
+    questions, hidden, form = exam.api({'workId': 'work-test', 'courseid': 'course-test', 'clazzId': 'class-test'})
     headers = fetch.call_args.kwargs['headers']
     assert headers['X-Requested-With'] == 'XMLHttpRequest'
     assert 'workId=work-test' in headers['Referer'] and 'clazzid=class-test' in headers['Referer']
@@ -548,15 +541,10 @@ def test_work_question_fetch_falls_back_to_detail_page_when_api_returns_empty(mo
     2026-11 实机日志：机械制造工艺 / 国家安全教育的作业在 api/work 里拿到
     0 道题，随后整门课被判「测验有未作答题目或平台未确认完成」而失败。
     """
-    from functions.deal_exam import DealExam
-    from core.font_decoder import FontDecoder
+    from courseark.platform.works import WorkPages
+    from courseark.content.font_decoder import FontDecoder
 
-    exam = DealExam.__new__(DealExam)
-    exam.headers = {'User-Agent': 'test-agent'}
-    exam.course_id = '266056498'
-    exam.class_id = '151893764'
-    exam.cpi = '496369168'
-    exam.font_decoder = FontDecoder()
+    exam = WorkPages('266056498', '151893764', '496369168', {'User-Agent': 'test-agent'}, FontDecoder())
 
     page = ('<form action="/mooc-ans/work/addStudentWorkNewWeb?_classId=151893764">'
             '<div class="TiMu"><div class="Zy_TItle">【判断】Flash可以制作动画</div>'
@@ -569,9 +557,9 @@ def test_work_question_fetch_falls_back_to_detail_page_when_api_returns_empty(mo
             return '<html><body>接口没有返回题目</body></html>'
         return page
 
-    monkeypatch.setattr('functions.deal_exam.doGet', fake_get)
+    monkeypatch.setattr('courseark.platform.works.doGet', fake_get)
 
-    questions, _hidden, form = exam._fetch_work_questions(
+    questions, _hidden, form = exam.chapter(
         '21a1d2be4e41424c83a1a22ec5bd5900', 'work-21a1d2be4e41424c83a1a22ec5bd5900',
         {'clazzId': '151893764', 'knowledgeid': '1219259957'})
 
@@ -583,13 +571,16 @@ def test_work_question_fetch_falls_back_to_detail_page_when_api_returns_empty(mo
     assert form is not None and form['found']
 
 
-@pytest.mark.parametrize('worker_name', ['sync_runner', 'session_runner'])
+@pytest.mark.parametrize('worker_name', ['sync', 'session'])
 def test_sync_and_session_logs_and_public_sse_redact_secrets(worker_name):
     import importlib
     from loguru import logger
     from app.main import _sse
-    module = importlib.import_module('worker.' + worker_name)
-    sink = Mock(); module.setup_logging(sink)
+    from worker import common
+    from courseark.config import job_options
+    assert job_options({}, worker_name)["llm"]["api_key"] == ""
+    sink = Mock()
+    common.setup_common_logging(sink)
     raw = "data: password=synthetic-password dtoken=synthetic-token"
     try:
         logger.debug(raw)
@@ -607,22 +598,22 @@ def test_sync_and_session_logs_and_public_sse_redact_secrets(worker_name):
     ('', 'class="TiMu" style="font-family:CXSECRET"', '\ue001'),
 ])
 def test_missing_font_aliases_and_case_never_release_encrypted_questions(prefix, marker, text):
-    from core.font_decoder import FontDecoder
-    from functions.deal_exam import DealExam
+    from courseark.content.font_decoder import FontDecoder
+    from courseark.content.questions import parse_single_question
     from lxml import etree
     html = prefix + f'<div {marker}><div class="Zy_TItle">【判断】{text}</div><input name="answertype12345"/></div>'
     decoded = FontDecoder().decode_page(html)
     node = etree.HTML(decoded).xpath('//div[contains(@class,"TiMu")]')[0]
-    assert DealExam.__new__(DealExam)._parse_single_question(node)['unreadable']
+    assert parse_single_question(node)['unreadable']
 
 
 def test_invalid_font_data_keeps_inline_alias_unresolved():
     import base64
-    from core.font_decoder import FontDecoder
-    from functions.deal_exam import DealExam
+    from courseark.content.font_decoder import FontDecoder
+    from courseark.content.questions import parse_single_question
     from lxml import etree
     encoded = base64.b64encode(b'not-a-font').decode()
     html = f'<style>@font-face{{font-family:cxsecret;src:url("data:font/ttf;base64,{encoded}")}}</style><div class="TiMu" style="font-family:cxsecret"><div class="Zy_TItle">【判断】未解码文字</div><input name="answertype12345"/></div>'
     node = etree.HTML(FontDecoder().decode_page(html)).xpath('//div[contains(@class,"TiMu")]')[0]
     assert node.get('data-font-unresolved') == 'true'
-    assert DealExam.__new__(DealExam)._parse_single_question(node)['unreadable']
+    assert parse_single_question(node)['unreadable']

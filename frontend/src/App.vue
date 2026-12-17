@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterView, useRoute } from "vue-router";
 import {
   BookOpen,
@@ -17,7 +17,8 @@ import {
   Sun,
   Users,
 } from "lucide-vue-next";
-import { api } from "./api";
+import { api, describeError } from "./api";
+import { capturedExamPrefill } from "./catalog";
 import {
   closeCreate,
   initialize,
@@ -30,14 +31,14 @@ import {
 import { attentionCounts, engineTotals } from "./overview";
 import { cycleTheme, initTheme, themeMode } from "./services/theme";
 import { handleEscape, modalState } from "./services/modal";
-import { onDesktopVerifyCaptured } from "./desktop";
+import { desktopBridge, onDesktopVerifyCaptured } from "./desktop";
 import { toast } from "./services/toast";
 import TaskDetail from "./components/task/TaskDetail.vue";
 import TaskCreateDialog from "./components/task/TaskCreateDialog.vue";
 import RunningBar from "./components/task/RunningBar.vue";
 import ConfirmHost from "./components/ui/ConfirmHost.vue";
 import ToastHost from "./components/ui/ToastHost.vue";
-import type { View } from "./types";
+import type { DesktopVerifyCaptured, View } from "./types";
 
 const route = useRoute();
 const isMini = computed(() => route.name === "mini");
@@ -108,27 +109,59 @@ function onKeydown(event: KeyboardEvent) {
   if (handleEscape()) event.preventDefault();
 }
 
+// 主窗只保留仍有登录缓存的启用账号所对应的验证窗。
+watch(
+  () => state.accounts.filter((account) => account.enabled && account.session?.has_session)
+    .map((account) => account.id).sort().join(","),
+  (ids) => {
+    if (!isMini.value) void desktopBridge()?.retainVerify(ids ? ids.split(",") : []).catch(() => {
+      toast.warning("未能更新验证窗状态，请手动关闭旧窗口");
+    });
+  },
+);
+
+let unsubscribeVerify: (() => void) | undefined;
+
+async function handleVerifyCaptured(data: DesktopVerifyCaptured) {
+  const prefill = capturedExamPrefill(data.accountId, data.url);
+  if (!prefill || !data.cookies.length) {
+    toast.warning("未能核对答题页或登录会话，请重新验证登录");
+    return;
+  }
+  try {
+    const saved = await api.accounts.saveSessionCookies(data.accountId, data.cookies, data.revision);
+    if (!unsubscribeVerify) return;
+    prefill.sessionRevision = saved.revision;
+    void refresh();
+    toast.success("已核对考试答题页和登录账号", {
+      detail: "点击下方按钮，将地址带入对应账号和班级",
+      duration: 20000,
+      action: {
+        label: "创建考试任务",
+        run: () => {
+          if (state.createPrefill) {
+            toast.warning("已有任务正在编辑，请关闭后重新打开验证窗");
+            return;
+          }
+          openCreate(prefill);
+        },
+      },
+    });
+  } catch (error) {
+    toast.warning("验证结果未保存", { detail: describeError(error) });
+  }
+}
+
 onMounted(() => {
   initTheme();
   void initialize();
   window.addEventListener("keydown", onKeydown);
-  // 桌面验证窗捕获到答题页地址 → 记住地址 + 回写 Cookie，供新建考试任务复用登录态
-  onDesktopVerifyCaptured((data) => {
-    state.capturedExamUrl = data.url;
-    void api.accounts.saveSessionCookies(data.accountId, data.cookies).catch(() => {
-      // 回写失败不阻塞：地址已经带回，Cookie 仍可在下次「验证登录」时刷新
-    });
-    toast.success("已捕获答题页地址", {
-      detail: "新建考试任务时会自动带入这个地址",
-      action: {
-        label: "立即创建考试任务",
-        run: () => openCreate({ feature: "exam", examUrl: data.url }),
-      },
-    });
-  });
+  unsubscribeVerify = onDesktopVerifyCaptured(handleVerifyCaptured);
 });
 
 onUnmounted(() => {
+  unsubscribeVerify?.();
+  unsubscribeVerify = undefined;
   window.removeEventListener("keydown", onKeydown);
   teardown();
 });

@@ -1,163 +1,98 @@
 <h1 align="center">课舟 · CourseArk</h1>
 
-<p align="center">在本机管理多个学习通账号，查看课程进度、安排任务，追踪每一个未完成项。</p>
+<p align="center">在自己的电脑上管理学习通账号、同步课程进度、安排任务，查清哪一项没完成。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.1/CourseArk-3.0.1-Setup.exe">下载 Windows 安装版</a></strong>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.1/CourseArk-3.0.1-Portable.exe">下载便携版</a>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.0.1/SHA256SUMS.txt">SHA-256 校验值</a>
-  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/tag/v3.0.1">v3.0.1 发布说明</a>
-  · <a href="docs/CHANGELOG.md">更新日志</a>
+  <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.0/CourseArk-3.1.0-Setup.exe">下载 Windows 安装版</a></strong>
+  · <strong><a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.0/CourseArk-3.1.0-Portable.exe">下载便携版</a></strong>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/download/v3.1.0/SHA256SUMS.txt">SHA-256 校验值</a>
+  · <a href="https://github.com/Xinghe-0203/CourseArk/releases/tag/v3.1.0">v3.1.0 发布说明</a>
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.png">
-  <img alt="课舟总览，展示账号验证率、今日任务点、并发占用、答题缓存、运行进度与待处理事项" src="docs/screenshots/home-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img src="docs/screenshots/overview.png" alt="课舟总览，左侧显示运行进度和排队任务，右侧列出需要处理的问题与操作入口" width="100%">
 </picture>
 
-**从「总览」开始。** 左侧显示每门课正在做什么、还需要多久，右侧列出登录失败、任务中断等需要处理的问题。切换页面后，底部运行条仍可查看进度和暂停任务。
+**第一次使用？** 从下方选择运行方式。已经装好了，可以直接看[从账号到任务](#从账号到任务)或[排查未完成的任务](#排查未完成的任务)。截图使用隔离环境中的演示账号和课程。
 
-## 第一次使用
+## 选择运行方式
 
-Windows x64 用户可以直接安装，也可以下载便携版运行。两个版本都内置 Python，使用同一份桌面端数据。升级前请先退出旧版，并备份数据目录。
+| 运行方式 | 准备工作 | 数据保存位置 |
+| --- | --- | --- |
+| Windows x64 安装版 | 运行 `Setup.exe`，按提示安装 | `%APPDATA%\AutoCxWebUI` |
+| Windows x64 便携版 | 直接运行 `Portable.exe`，无需安装 | 与安装版共用数据，移动程序不会带走数据 |
+| 本地网页版 | 下载[源码](https://github.com/Xinghe-0203/CourseArk/archive/refs/tags/v3.1.0.zip)，安装 Python 3.10 或更高版本 | 项目下的 `data/` |
 
-安装包尚未进行代码签名，Windows 首次运行时可能显示 SmartScreen 提示。下载后可用上方 SHA-256 校验值核对文件。
+两个桌面版本均内置 Python。安装包和便携包未做代码签名。下载后可在 PowerShell 运行 `Get-FileHash .\CourseArk-3.1.0-Portable.exe -Algorithm SHA256`，与上方校验文件中的同名条目比对。
 
-1. **添加账号**　打开「账号」，添加自己有权使用的账号，依次点击「验证登录」和「同步课程」。
-2. **选择课程**　在「课程」切换账号，核对课程名称、已完成的任务点和最近一次任务。
-3. **安排任务**　在课程旁点击「创建任务」，选择处理范围、开始时间和备注。也可以在「新建任务」中一次选择多门课程。
-4. **复查结果**　在「任务 → 需处理」打开详情，查看没有完成的条目和具体原因。需要排查时，可以按阶段、级别或关键词检索日志。
-
-| 按账号查看课程 | 在深色模式下管理队列 |
-| :---: | :---: |
-| [![课程列表，显示各门课程的任务点进度和最近任务](docs/screenshots/courses.png)](docs/screenshots/courses.png) | [![任务列表，显示排队顺序、定时开始时间、暂停状态和实时进度](docs/screenshots/queue-dark.png)](docs/screenshots/queue-dark.png) |
+> [!IMPORTANT]
+> **从旧版升级前，请退出所有课舟进程，复制整个数据目录作为备份。** v3.1.0 首次启动会升级本地数据库。需要回退时，请配合原版本恢复整份备份。
 
 <details>
-<summary>查看任务详情截图 · 如何找到没有完成的任务点</summary>
+<summary><strong>运行本地网页版</strong></summary>
 
-打开「任务点」页签，选择「未完成」即可缩小排查范围。顶部摘要会区分失败、受阻和执行中断，下面列出每个条目的处理结果。
+Windows 可双击项目根目录的 `start.bat`。第一次运行会创建虚拟环境并安装依赖。端口被占用时可运行 `.\start.bat --port 8850`。
 
-![任务详情抽屉，列出未完成原因和各任务点的状态](docs/screenshots/task-drawer-units.png)
-
-</details>
-
-## 视频结束后，章节测验如何继续？
-
-从 v3.0.1 起，视频阶段结束后，课舟会重新读取当前课程和班级的章节目录，逐章核对原计划中的测验。平台已确认完成的测验会自动跳过。
-
-| 任务提示 | 接下来会怎样 |
-| --- | --- |
-| 等待重试测验 | 任务动态显示原因和预计重试时间。读取超时或短暂断网时，通常等待 2 秒再试一次。 |
-| HTTP 403，平台拒绝访问 | 若允许重试，同一任务的整批测验最多等待一次平台冷却，通常为 120–180 秒。再次被拒绝就停止，保留已完成的进度。 |
-| 登录失效或需要安全验证 | 任务停止。登录失效时在「账号」重新验证登录，安全验证请本人在学习通完成。 |
-| 提交响应超时 | 课舟不会因这次超时自动重交。请先在学习通核对提交状态，再决定是否重新执行。 |
-
-打开「任务 → 需处理」查看中断原因。下图中，第一章测验重试后仍被拒绝，后面 18 个测验尚未开始。点击「查看日志」可以核对重试经过。
-
-![章节测验中断提示，显示 HTTP 403、自动重试次数、未开始的测验数和保留的进度](docs/screenshots/quiz-detail.png)
-
-以上截图来自隔离环境中的界面测试。账号、课程和统计数字均为演示数据。
-
-## 在浏览器里使用
-
-需要 Python 3.10 或更高版本。仓库已包含构建好的前端，直接运行网页版无需安装 Node.js。
-
-**Windows** 下双击 `start.bat`。首次启动会在用户目录创建虚拟环境并安装依赖。默认地址为 [127.0.0.1:8848](http://127.0.0.1:8848)。如果端口被占用，可在项目目录运行 `.\start.bat --port 8850`。
-
-**手动启动** 时，在项目目录和已激活的 Python 虚拟环境中运行以下命令。
+也可以在项目根目录用已激活的 Python 虚拟环境启动。仓库包含编译好的网页资源，直接运行无需 Node.js。
 
 ```sh
 python -m pip install -r requirements.txt
-python run.py
+python run.py --open
 ```
 
-仅想预览界面时，可按下方开发说明启动演示环境，无需添加真实账号。
+默认地址为 [http://127.0.0.1:8848](http://127.0.0.1:8848)。服务只监听本机回环地址。用浏览器打开本机页面后，保留启动服务的终端窗口。
+
+</details>
+
+## 从账号到任务
+
+1. **添加账号**　在「账号」添加自己有权使用的账号，点击「验证登录」，成功后点击「同步课程」。
+2. **核对课程**　在「课程」选择账号，确认课程和班级。每行显示平台同步的任务点进度和最近任务。同步中断时，课舟保留上次成功的进度并提示刷新。
+3. **创建任务**　点击课程旁的「创建任务」，选择课程任务点、独立作业或独立考试。核对处理范围、提交选项和开始时间后再创建。右上角「新建任务」也支持批量选择课程。
+4. **跟踪进度**　在「任务 → 进行中」查看定时开始时间、队列位置和暂停状态。离开任务页后，仍可通过底部运行条打开详情。
+
+| 按账号核对课程与班级 | 在深色模式下查看任务队列 |
+| :---: | :---: |
+| [![课程页显示各班级的任务点进度与最近任务](docs/screenshots/courses.png)](docs/screenshots/courses.png) | [![任务列表显示定时、排队、暂停和运行状态](docs/screenshots/tasks-dark.png)](docs/screenshots/tasks-dark.png) |
+
+<details>
+<summary>查看新建任务和任务点明细</summary>
+
+| 选择任务类型、课程和时间 | 逐项核对完成、失败和受阻状态 |
+| :---: | :---: |
+| [![新建任务对话框，已选一个账号的一门课程](docs/screenshots/create-task.png)](docs/screenshots/create-task.png) | [![任务点明细，显示失败原因和各项进度](docs/screenshots/task-units.png)](docs/screenshots/task-units.png) |
+
+</details>
+
+**只看课程和进度无需配置 AI。** 如需使用模型，在「设置 → AI 服务」填写接口地址、模型名称和密钥。使用前请核对「学习方式」中的提交选项。调用外部模型时，题目和选项等内容会发送至你指定的服务。
+
+## 排查未完成的任务
+
+在「任务 → 需处理」打开一条记录，先看失败原因，再到「任务点」查看未完成项。确认可以重试后，点击「重新执行」。**新版保留原记录**，可以在新任务详情点击「查看原任务日志」，按阶段或关键词过滤，下载日志后再返回重试任务。
+
+| 重试任务保留来源 | 原任务日志可以搜索、筛选和下载 |
+| :---: | :---: |
+| [![重新执行后，详情中显示原任务编号和查看原任务日志按钮](docs/screenshots/retry.png)](docs/screenshots/retry.png) | [![原任务的日志和返回重试任务按钮](docs/screenshots/original-log.png)](docs/screenshots/original-log.png) |
+
+| 遇到的情况 | 可以怎么做 |
+| --- | --- |
+| 一直排队或无法继续 | 查看开始时间、并发名额和同账号任务。显示「已暂停」后才释放名额。 |
+| 已有相同课程的任务 | 参数相同时，重试会打开已有任务。范围不同则先核对两次选择，等待已有任务结束或手动停止。 |
+| 登录失效、HTTP 403 或需要验证 | 核对账号和课程权限。平台要求验证码、人脸或考试码时，请本人在学习通完成验证。 |
+| HTTP 429 或提示冷却 | 在「设置 → 环境自检」查看等待时间，避免连续重试。 |
+| 提交后断网或超时 | 请先在学习通确认提交记录。课舟不会因一次超时自动重复提交。 |
 
 ## 数据与隐私
 
-| 运行方式 | 默认数据目录 |
-| --- | --- |
-| Windows 安装版、便携版 | `%APPDATA%\AutoCxWebUI` |
-| 网页版 | 项目下的 `data/` |
+- 账号文件、数据库和本机备份可能含有明文密码、密钥、Cookie 或签名链接。请限制数据目录的访问权限，勿将其上传到仓库或问题反馈中。
+- 文件日志默认保留 7 天，任务历史默认不自动清理。使用源码时，可运行 `python tools/audit_logs.py` 生成不含日志原文和文件名的统计摘要。
+- 本项目与学习通官方无关联。请遵守学校与平台规定，仅在获得授权的范围内使用。
 
-- 本机服务仅监听回环地址。账号、登录缓存、设置、答题缓存、任务记录和日志保存在本机。备份时请先退出应用，再复制整个数据目录。
-- 登录和同步课程需要访问学习通。启用外部 AI 服务后，处理题目时会向你配置的服务发送相关内容。使用前请确认课程规则与服务的数据处理方式。
-- 请遵守学校和平台要求。遇到验证码或安全验证时，请本人在平台完成验证。提交问题反馈前，移除密码、Cookie、密钥、完整登录链接和个人信息。
+## 开发与反馈
 
-## 常见问题
+[架构与开发指南](docs/architecture.md) · [完整更新日志](docs/CHANGELOG.md) · [提交问题](https://github.com/Xinghe-0203/CourseArk/issues)
 
-**课程显示 0/0，或者进度和学习通不一致？**
+反馈时请提供版本号、运行方式、复现步骤和脱敏后的错误提示。请勿附上真实账号、原始数据库或带签名的网址。
 
-先在「课程」点击「同步课程」，再与学习通课程页核对。课程列表展示最近同步的进度，任务详情记录当次执行结果。部分课程只安排考试，没有章节任务点。
-
-**任务一直排队或停止更新？**
-
-先查看「任务 → 进行中」的排队原因。定时开始、同一账号已有任务、并发已满都会让任务等待。若进度长时间不变，在「设置 → 环境自检」检查运行环境和网络，再查看该任务的日志。
-
-**需要保留故障现场？**
-
-在任务详情里先下载日志或导出事件。选择「重新执行」后，应用会在新任务创建成功时清理被替换的旧记录和日志。
-
-**只想管理课程，需要配置 AI 吗？**
-
-账号同步、课程列表和进度查看无需 AI 密钥。需要使用 AI 时，可在「设置 → AI 服务」中填写服务地址、模型和密钥，再测试连接。
-
-## 本地开发
-
-前端使用 Vue 3 和 TypeScript，通过 HTTP 和 SSE 连接 FastAPI。后端用 SQLite 存储任务与事件，由独立进程执行任务。Electron 桌面端复用同一套前端与本机服务。
-
-<details>
-<summary>安装开发依赖、运行测试和预览演示数据</summary>
-
-建议使用 Node.js 22.12 或更新版本。在项目根目录运行以下命令，Python 部分使用已激活的虚拟环境。
-
-```sh
-python -m pip install -r requirements-dev.txt
-python -m playwright install chromium
-npm --prefix frontend ci
-npm --prefix frontend run build
-npm --prefix frontend test
-python -m pytest tests cli_copy/tests -q
-python tools/smoke_test.py --mock
-python tools/ui_check.py
-```
-
-修改前端后，重新执行 `npm --prefix frontend run build` 更新 `webui_static/vue/`。界面测试使用临时数据目录，停用调度器和真实平台连接。运行以下命令可在 [本机 8899 端口](http://127.0.0.1:8899) 打开演示环境。
-
-```sh
-python tools/ui_check.py --serve --port 8899
-```
-
-</details>
-
-<details>
-<summary>构建 Windows x64 安装版与便携版</summary>
-
-在 Windows x64 上安装 CPython 3.13 x64、Node.js 22.12 或更新版本。首次打包需要联网获取 Electron、嵌入式 Python 和依赖。
-
-```powershell
-npm --prefix frontend ci
-npm --prefix desktop ci
-npm --prefix desktop exec -- install-electron
-npm --prefix desktop test
-$env:AUTOCXWEBUI_BUILD_PYTHON = py -3.13 -c "import sys; print(sys.executable)"
-npm --prefix desktop run dist:win
-npm --prefix desktop run smoke:runtime
-npm --prefix desktop run smoke:packaged
-```
-
-构建产物位于 `desktop/dist/`。开发时可使用 `npm --prefix desktop run dev`，默认优先使用项目的 `.venv`，也可通过 `AUTOCXWEBUI_PYTHON` 指定解释器。运行打包测试前，请确保当前终端没有设置 `ELECTRON_RUN_AS_NODE`。
-
-推送与桌面版本号匹配的标签（如 `v3.0.1`）会触发 [Windows 发布工作流](.github/workflows/release-desktop.yml)。GitHub Actions 运行前端、后端和桌面端测试，验证打包后的应用和便携版能正常启动、退出，再将安装版、便携版和 `SHA256SUMS.txt` 上传到 GitHub Releases。发布说明取自[更新日志](docs/CHANGELOG.md)中对应版本的条目。
-
-</details>
-
-## 文档与许可
-
-[架构说明](docs/architecture.md) · [版本变更](docs/CHANGELOG.md) · [平台协议调研](docs/research-exam.md) · [相关项目调研](docs/research-github.md) · [反馈问题](https://github.com/Xinghe-0203/CourseArk/issues)
-
-课舟采用 [MIT 许可证](LICENSE)。`cli_copy/` 包含同一维护者的 AutoChaoxingCLI 源码副本及适配代码。第三方依赖沿用各自的许可。
-
-- 字体参考数据来自 [OCS CDN](https://cdn.ocsjs.com/resources/font/font_ref_cx.bin)，实现参考 [ocsjs](https://github.com/ocsjs/ocsjs/tree/main/packages/scripts/src/utils/font-decrypt)。详见[来源说明](cli_copy/resource/font-reference-NOTICE.md)与 [OCS MIT 许可](cli_copy/resource/OCS-MIT-LICENSE.txt)。
-- 字形匹配特征基于 [思源黑体](https://github.com/adobe-fonts/source-han-sans)，仅包含特征数据。参见 [SIL OFL 1.1](cli_copy/resource/SourceHanSans-OFL-LICENSE.txt)。
-- 感谢 [Samueli924/chaoxing](https://github.com/Samueli924/chaoxing) 和 [sweetcornna/chaoxing-fanya](https://github.com/sweetcornna/chaoxing-fanya) 提供技术参考。
+课舟使用 [MIT 许可证](LICENSE)。平台协议和解析逻辑源自同一维护者的 AutoChaoxingCLI，现由 `courseark/` 独立维护。感谢 [Samueli924/chaoxing](https://github.com/Samueli924/chaoxing) 和 [sweetcornna/chaoxing-fanya](https://github.com/sweetcornna/chaoxing-fanya) 提供技术参考。字体参考数据与许可见[来源说明](courseark/resources/font-reference-NOTICE.md)、[OCS MIT 许可](courseark/resources/OCS-MIT-LICENSE.txt)和 [SIL OFL 1.1](courseark/resources/SourceHanSans-OFL-LICENSE.txt)。

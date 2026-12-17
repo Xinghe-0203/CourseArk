@@ -43,7 +43,7 @@ def test_setup_logging_defaults_info_without_params(monkeypatch):
 
 # ---------------- 任务文件携带 log_level 与 log_retention_days ----------------
 
-def test_build_task_file_carries_log_settings(sandbox, monkeypatch):
+def test_build_task_payload_carries_log_settings(sandbox, monkeypatch):
     from app.task_manager import TaskManager
     from app.database import Database
 
@@ -58,7 +58,7 @@ def test_build_task_file_carries_log_settings(sandbox, monkeypatch):
     row = {"id": "ll-task", "account_id": "acc", "feature": "course_all",
            "status": "pending", "params_json": "{}"}
     account = {"id": "acc", "username": "u", "password": "p", "label": "L"}
-    payload = manager._build_task_file(row, account)
+    payload = manager._build_task_payload(row, account)
     assert payload["log_retention_days"] == 3
     # 设置层 log_level 注入 params.advanced，runner 端据此收敛 sink 级别
     assert payload["params"]["advanced"]["log_level"] == "WARNING"
@@ -77,10 +77,10 @@ class _CaptureSink:
 
 def test_module_logger_carries_caller_payload():
     """T11.3：_ModuleLogger 发出的 log 事件带调用方 module:function:line。"""
-    from cli_copy.core import runtime
+    from courseark import runtime
 
     sink = _CaptureSink()
-    runtime.set_sink(sink)
+    runtime.current().sink = sink
     try:
         runtime.logger.warning("关注一下 {}", "这里")
         event, level, message, payload = sink.records[-1]
@@ -89,7 +89,7 @@ def test_module_logger_carries_caller_payload():
         assert payload and "module" in payload
         assert "test_log_level_chain" in payload["module"]
     finally:
-        runtime.set_sink(None)
+        runtime.current().sink = None
 
 
 def test_loguru_sink_respects_level_threshold(monkeypatch):
@@ -116,10 +116,10 @@ def test_runner_emit_line_level_filtered():
     """端到端（进程内）：EventSink 不做级别过滤（协议事件必须全量透传），
     级别闸门在 loguru sink——验证 runner 侧 logger.debug 不产生输出而
     sink.emit 直发仍可见。"""
-    from cli_copy.core import runtime
+    from courseark import runtime
 
     sink = _CaptureSink()
-    runtime.set_sink(sink)
+    runtime.current().sink = sink
     try:
         runtime.logger.debug("debug line")
         runtime.emit("work_result", "协议事件", level="info", stage="x")
@@ -128,4 +128,4 @@ def test_runner_emit_line_level_filtered():
         assert "debug" in levels
         assert "info" in levels
     finally:
-        runtime.set_sink(None)
+        runtime.current().sink = None

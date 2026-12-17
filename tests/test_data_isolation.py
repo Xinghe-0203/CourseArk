@@ -1,7 +1,7 @@
 """
 数据隔离约束：
-- cli_copy 副本目录只读，运行期不得产生 config.yml / logs / data 等文件
-- 副本的默认用户数据路径在 Worker 环境下重定向到 WebUI 数据目录
+- courseark 引擎目录只读，运行期不得产生 config.yml / logs / data 等文件
+- 引擎的默认用户数据路径在 Worker 环境下重定向到 WebUI 数据目录
 - 源 AutoChaoxingCLI 目录永不写入
 """
 
@@ -12,7 +12,7 @@ import sys
 import pytest
 
 WEBUI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLI_COPY = os.path.join(WEBUI_ROOT, "cli_copy")
+ENGINE_DIR = os.path.join(WEBUI_ROOT, "courseark")
 SOURCE_CLI = os.path.join(os.path.dirname(WEBUI_ROOT), "AutoChaoxingCLI")
 
 RUNTIME_ARTIFACTS = ("config.yml", "logs", "data", "download")
@@ -20,42 +20,38 @@ RUNTIME_ARTIFACTS = ("config.yml", "logs", "data", "download")
 
 def test_paths_redirect_when_env_is_set(sandbox, monkeypatch):
     monkeypatch.setenv("AUTOCXWEBUI_DATA_DIR", sandbox)
-    sys.path.insert(0, CLI_COPY)
-    from core.paths import get_base_dir, get_user_data_path
+    from courseark.paths import get_base_dir, get_user_data_path
 
     assert get_base_dir() == sandbox
     assert get_user_data_path("config.yml").startswith(sandbox)
 
 
-def test_resource_path_still_points_to_copy(monkeypatch, sandbox):
-    """资源文件（字体映射表）必须仍从副本目录读取，不能被数据目录覆盖"""
+def test_resource_path_still_points_to_package(monkeypatch, sandbox):
+    """资源文件（字体映射表）必须仍从引擎目录读取，不能被数据目录覆盖"""
     monkeypatch.setenv("AUTOCXWEBUI_DATA_DIR", sandbox)
-    sys.path.insert(0, CLI_COPY)
-    from core.paths import get_resource_path
+    from courseark.paths import get_resource_path
 
-    resource = get_resource_path(os.path.join("resource", "font_map_table.json"))
-    assert resource.startswith(CLI_COPY)
+    resource = get_resource_path("font_map_table.json")
+    assert resource.startswith(ENGINE_DIR)
     assert os.path.exists(resource)
 
 
 def test_config_is_pure_memory(sandbox, monkeypatch):
-    """v2.4.0 T2：Config 纯内存化后不再读写 config.yml，数据目录/副本目录均零残留"""
+    """v2.4.0 T2：Config 纯内存化后不再读写 config.yml，数据目录/引擎目录均零残留"""
     monkeypatch.setenv("AUTOCXWEBUI_DATA_DIR", sandbox)
-    sys.path.insert(0, CLI_COPY)
-    from core.config import Config
+    from courseark.config import options
 
-    monkeypatch.setattr(Config, "_data", None)
-    data = Config.data()
+    data = options()
     assert isinstance(data, dict) and data["video"]["mode"] == "hybrid"
     assert not os.path.exists(os.path.join(sandbox, "config.yml"))
-    assert not os.path.exists(os.path.join(CLI_COPY, "config.yml"))
+    assert not os.path.exists(os.path.join(ENGINE_DIR, "config.yml"))
 
 
-def test_cli_copy_has_no_runtime_artifacts():
-    """副本目录不应残留运行期生成的文件"""
+def test_courseark_has_no_runtime_artifacts():
+    """引擎目录不应残留运行期生成的文件"""
     leftovers = [name for name in RUNTIME_ARTIFACTS
-                 if os.path.exists(os.path.join(CLI_COPY, name))]
-    assert not leftovers, f"副本目录存在运行期文件: {leftovers}"
+                 if os.path.exists(os.path.join(ENGINE_DIR, name))]
+    assert not leftovers, f"引擎目录存在运行期文件: {leftovers}"
 
 
 def test_worker_launch_env_includes_data_dir(sandbox, monkeypatch):
@@ -107,9 +103,9 @@ def test_source_cli_dir_not_written_by_webui():
         importlib.reload(paths_module)
 
 
-def test_worker_runner_sets_up_without_writing_copy(sandbox, monkeypatch, tmp_path):
+def test_worker_setup_keeps_package_read_only(sandbox, monkeypatch, tmp_path):
     """
-    以子进程方式运行 Worker，验证它不会在副本目录产生文件。
+    以子进程方式运行 Worker，验证它不会在引擎目录产生文件。
     任务故意指向不存在的账号凭据 -> 触发登录失败，但不影响本约束的检查。
     """
     import json
@@ -142,10 +138,9 @@ def test_worker_runner_sets_up_without_writing_copy(sandbox, monkeypatch, tmp_pa
     # 只跑导入与配置初始化，不发起真实网络请求（v2.4.0 T2：Config 纯内存，不再写 config.yml）
     probe = (
         "import sys, os;"
-        f"sys.path.insert(0, r'{CLI_COPY}');"
-        "from core.paths import get_base_dir;"
-        "from core.config import Config;"
-        "Config.data();"
+        "from courseark.paths import get_base_dir;"
+        "from courseark.config import options;"
+        "options();"
         "print(get_base_dir())"
     )
     result = subprocess.run([sys.executable, "-c", probe], env=env,

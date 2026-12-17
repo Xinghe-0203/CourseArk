@@ -1,17 +1,9 @@
 """答题缓存/题干乱码检测：字体加密残留必须被拦截，正常生僻词不能误杀。"""
 
-import os
-import sys
 
-WEBUI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLI_COPY = os.path.join(WEBUI_ROOT, "cli_copy")
-for path in (WEBUI_ROOT, CLI_COPY):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-from app import paths, question_bank_manager as bank  # noqa: E402
-from core.answer_quality import encoding_issues, question_encoding_issues  # noqa: E402
-from core.answer_validation import normalize_answer  # noqa: E402
+from app import paths, question_bank_manager as bank
+from courseark.content.answer_quality import encoding_issues, question_encoding_issues
+from courseark.content.answer_validation import normalize_answer
 
 
 GARBLED_ANSWER = "忑速忝忔忞忟热处忕为，和"
@@ -106,7 +98,7 @@ def test_clean_anomalies_only_deletes_suspicious_rows(sandbox):
 
 
 def test_worker_cache_lookup_skips_suspicious_rows(sandbox):
-    from utils.question_bank import QuestionBank
+    from courseark.answers.cache import QuestionBank
 
     worker_bank = QuestionBank(db_path=paths.QUESTION_BANK_FILE)
     try:
@@ -132,7 +124,7 @@ def test_worker_cache_lookup_skips_suspicious_rows(sandbox):
 
 
 def test_work_form_marks_garbled_question_unreadable():
-    from core import work_form
+    from courseark.content import work_form
 
     html = f"""
     <form action="/mooc-ans/work/addStudentWorkNewWeb?x=1">

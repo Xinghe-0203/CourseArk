@@ -4,58 +4,22 @@
 用 sqlite3 set_trace_callback 统计一次请求触发的 SQL 条数：
 - /api/tasks?limit=100        未完成单元数必须走一次批量预取，不能逐行查询
 - /api/completed?limit=30     逐题明细必须走一次批量预取
-- /api/workspace/accounts     每账号一遍分页 + 一次批量预取
+- /api/workspace/accounts     跨账号批量汇总及分页
 
 阈值取实测值上浮少量余量，防止未来改动悄悄退回 N+1。
 """
-import os
-import shutil
-import sys
-import tempfile
+import pytest
+from fastapi.testclient import TestClient
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-
-import pytest  # noqa: E402
-
-from fastapi.testclient import TestClient  # noqa: E402
-
-from app import events, main as main_module  # noqa: E402
-from app.database import Database  # noqa: E402
-from app.task_manager import TaskManager  # noqa: E402
+from app import accounts, main as main_module
 
 
 @pytest.fixture()
-def app_client(monkeypatch):
-    # 临时目录放到系统 temp：此前用 ROOT/.tmp-gate 会在仓库（甚至父目录）里留垃圾。
-    tmp = tempfile.mkdtemp(prefix="autocxwebui-nplus1-")
-    monkeypatch.setenv("AUTOCXWEBUI_DATA_DIR", tmp)
-    from app import paths
-    paths.DATA_DIR = tmp
-    paths.CONTROL_DIR = os.path.join(tmp, "control")
-    paths.TASK_DIR = os.path.join(tmp, "tasks")
-    paths.LOG_DIR = os.path.join(tmp, "logs")
-    paths.EXPORT_DIR = os.path.join(tmp, "exports")
-    paths.DOWNLOAD_DIR = os.path.join(tmp, "downloads")
-    paths.ACCOUNTS_FILE = os.path.join(tmp, "accounts.json")
-    paths.SETTINGS_FILE = os.path.join(tmp, "settings.json")
-    paths.SETTINGS_BACKUP_FILE = os.path.join(tmp, "settings.backup.json")
-    paths.DATABASE_FILE = os.path.join(tmp, "webui.db")
-    paths.QUESTION_BANK_FILE = os.path.join(tmp, "question_bank.db")
-    paths.ensure_dirs()
-
-    db = Database()
-    hub = events.EventHub()
-    manager = TaskManager(db, hub)
-    main_module.db = db
-    main_module.hub = hub
-    main_module.manager = manager
-    client = TestClient(main_module.create_app())
-
-    yield client, db
-
-    db.close()
-    shutil.rmtree(tmp, ignore_errors=True)
+def app_client(sandbox):
+    """使用统一隔离路径，避开调度器的后台轮询对 SQL 计数的干扰。"""
+    client = TestClient(main_module.create_app(), base_url="http://127.0.0.1:8848")
+    yield client, main_module.db
+    client.close()
 
 
 def _seed_workspace(client, db, n_tasks=30):
@@ -65,10 +29,7 @@ def _seed_workspace(client, db, n_tasks=30):
     })
     assert created.status_code == 201, created.text
     account_id = created.json()["id"]
-    try:
-        db.create_run("run-nplus1", n_tasks)
-    except Exception:
-        pass
+    db.create_run("run-nplus1", n_tasks)
     for i in range(n_tasks):
         status = "succeeded" if i % 2 == 0 else "running"
         task_id = f"np-{i:03d}"
@@ -97,6 +58,8 @@ def _seed_workspace(client, db, n_tasks=30):
 
 
 def _count_sql(db, fn):
+    # 预置事件的写入不属于被测读取操作，先排空缓冲。
+    db.flush_events()
     count = {"n": 0}
 
     def tracer(statement):
@@ -128,15 +91,76 @@ def test_completed_sql_upper_bound(app_client):
 
 
 def test_workspace_sql_upper_bound(app_client):
-    """/api/workspace/accounts 每账号一遍分页 + 一次批量预取"""
+    """/api/workspace/accounts 跨账号批量汇总及分页"""
     client, db = app_client
     _seed_workspace(client, db, n_tasks=30)
     baseline = _count_sql(db, lambda: client.get("/api/workspace/accounts"))
-    # 账号 1 + 课程同步表 2 + 分页 1 + recent 1 + count×5 + plans 1 + results 1 ≈ 13；
-    # 实测 58：workspace 还有账号列表、每账号 while-True 分页循环（每账号常数条）、
-    # course/live 快照与 workspace-stats 聚合等每账号固定成本——它们不随同任务重复扫表
-    # 增长，不属于 N+1；上界防的是「每任务一条」型回退，故取实测 1.5 倍余量 90。
-    assert baseline <= 90, f"/api/workspace/accounts SQL 数 {baseline} 超过上界（疑似 N+1 回退）"
+    assert baseline <= 10, f"/api/workspace/accounts SQL 数 {baseline} 超过上界"
+
+
+def test_many_accounts_constant_queries_and_separate_history(app_client, monkeypatch):
+    client, db = app_client
+    ids = []
+    for index in range(20):
+        key = accounts.create_account(f"1380000{index:04d}", "test-password")["id"]
+        ids.append(key)
+        db.replace_courses(key, [{"course_id": "same", "class_id": key, "name": f"课程 {index}"}])
+        statuses = ["succeeded"] * 14 + ["failed", "interrupted", "paused", "running", "pending"]
+        for number, status in enumerate(statuses):
+            db.create_task({"id": f"{key}-{number:02}", "account_id": key, "feature": "exam",
+                            "status": status, "created_at": 1000 + number})
+        db.create_task({"id": f"hidden-{key}", "account_id": key,
+                        "feature": "learn_count", "status": "failed"})
+    main_module.sessions.save(ids[-1], [{"name": "sid", "value": "private"}])
+    loads = []
+    original = main_module.sessions._all
+
+    def load_sessions():
+        loads.append(True)
+        return original()
+
+    monkeypatch.setattr(main_module.sessions._get(), "_all", load_sessions)
+    responses = []
+    count = _count_sql(db, lambda: responses.append(client.get("/api/workspace/accounts")))
+    assert count <= 10
+    assert len(loads) == 1
+    assert responses[0].status_code == 200
+    assert "private" not in responses[0].text
+    groups = responses[0].json()["items"]
+    assert len(groups) == len(ids)
+    for group in groups:
+        key = group["account"]["id"]
+        assert group["account"]["session"]["has_session"] == (key == ids[-1])
+        assert [c["class_id"] for c in group["courses"]] == [key]
+        assert group["counts"] == {"active": 1, "pending": 1, "paused": 1,
+                                    "succeeded": 14, "failed": 2}
+        assert [item["status"] for item in group["tasks"]] == ["pending", "running", "paused"]
+        assert [item["id"] for item in group["recent"]] == [
+            f"{key}-{number:02}" for number in range(15, 3, -1)]
+    assert _count_sql(db, lambda: responses.append(client.get("/api/accounts"))) == 1
+    assert all(item["course_count"] == 1 for item in responses[-1].json()["items"])
+    assert len(loads) == 2
+
+
+def test_event_batch_over_expression_and_binding_limits(app_client):
+    _, db = app_client
+    ids = [f"task-{i}" for i in range(1201)]
+    offsets = {}
+    for key in (ids[0], ids[399], ids[400], ids[999], ids[1200]):
+        db.add_event(key, "a", "work_result", "previous")
+        offsets[key] = db.add_event(key, "a", "work_plan", "latest")
+        db.add_event(key, "a", "work_result", "one")
+        db.add_event(key, "a", "work_result", "two")
+    plans = db.work_plans_batch(ids)
+    assert plans.keys() == offsets.keys()
+    cursors = {key: plan["id"] for key, plan in plans.items()}
+    result = db.events_after_batch(ids + ids, cursors, "work_result", 5)
+    assert set(result) == set(ids)
+    assert result[ids[741]] == []
+    for key in offsets:
+        assert [row["message"] for row in result[key]] == ["one", "two"]
+    last = db.events_after_batch(ids, cursors, "work_result", 1)
+    assert last[ids[1200]][0]["message"] == "two"
 
 
 def test_batch_methods_shape(app_client):
@@ -153,3 +177,39 @@ def test_batch_methods_shape(app_client):
     for tid in ("np-001", "np-003", "np-005"):
         assert len(answers[tid]) == 4
         assert answers[tid][0]["event"] == "answer_result"
+
+
+def test_live_history_and_run_counts_are_batched(app_client):
+    client, db = app_client
+    _seed_workspace(client, db, n_tasks=40)
+    for i in range(1, 40, 2):
+        db.update_task(f"np-{i:03d}", started_at=1234)
+    for i in range(140):
+        db.add_event("np-001", "a", "log", f"普通消息 {i}")
+    db.add_event("np-001", "a", "media_progress", "视频进度", stage="video",
+                 payload={"name": "当前课程", "current": 20, "total": 80})
+
+    responses = []
+    count = _count_sql(db, lambda: responses.append(client.get("/api/tasks?include_live=1")))
+    assert count <= 10
+    live = {row["id"]: row.get("live") for row in responses[-1].json()["items"]}
+    single = client.get("/api/tasks/np-001").json()["live"]
+    assert live["np-001"]["activity"] == single["activity"]
+    assert "当前课程" in single["activity"]
+    assert live["np-001"]["unit"] == single["unit"]
+    assert live["np-002"] is None
+    assert db.latest_events_batch(["np-001"], 60, business=True)["np-001"] == db.list_events(
+        "np-001", limit=60, latest=True, business=True)
+
+    for i in range(1, 40, 2):
+        db.set_task_status(f"np-{i:03d}", "failed")
+        db.create_run(f"empty-{i}", 0)
+    count = _count_sql(db, lambda: responses.append(client.get("/api/completed?limit=100")))
+    assert count <= 8
+    items = responses[-1].json()["items"]
+    assert len(items) == 40
+    assert all(row["unfinished_units"] == (5 if row["status"] == "failed" else 0) for row in items)
+    assert _count_sql(db, lambda: responses.append(client.get("/api/runs"))) == 1
+    counts = {row["id"]: row["tasks"] for row in responses[-1].json()["items"]}
+    assert counts["run-nplus1"] == 40
+    assert counts["empty-1"] == 0

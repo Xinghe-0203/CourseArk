@@ -14,8 +14,11 @@ contextBridge.exposeInMainWorld("coursearkDesktop", {
   closeWindow: (route) => ipcRenderer.invoke("windows:close", route),
   /** T16：打开应用内安全验证窗（注入登录态 → 用户手动验证 → 捕获答题页地址）。 */
   openVerify: (payload) => ipcRenderer.invoke("verify:open", payload),
+  retainVerify: (accountIds) => ipcRenderer.invoke("verify:retain", accountIds),
   /** T16：订阅验证窗捕获的答题页地址（含窗口 Cookie，渲染端负责回写）。 */
   onVerifyCaptured: (handler) => {
-    ipcRenderer.on("verify:captured", (_event, data) => handler(data));
+    const listener = (_event, data) => handler(data);
+    ipcRenderer.on("verify:captured", listener);
+    return () => { ipcRenderer.removeListener("verify:captured", listener); };
   },
 });

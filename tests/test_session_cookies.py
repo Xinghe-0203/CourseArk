@@ -58,9 +58,11 @@ def test_session_cookies_import_validates_payload(app_client, account_with_sessi
 
 def test_session_cookies_import_writes_back(app_client, account_with_session):
     account_id = account_with_session["id"]
+    revision = app_client.get(f"/api/accounts/{account_id}/session").json()["revision"]
     response = app_client.post(
         f"/api/accounts/{account_id}/session/cookies",
-        json={"items": [
+        json={"revision": revision, "items": [
+            {"name": "_uid", "value": "456", "domain": ".chaoxing.com"},
             {"name": "vc3", "value": "token-after-captcha",
              "domain": ".chaoxing.com", "path": "/", "expires": 1893456000,
              "secure": True, "httpOnly": True},
@@ -69,12 +71,13 @@ def test_session_cookies_import_writes_back(app_client, account_with_session):
         ]},
     )
     assert response.status_code == 200
-    assert response.json()["count"] == 2
+    assert response.json()["count"] == 3
+    assert response.json()["revision"] != revision
 
     service = session_service.SessionService()
     entry = service.get(account_id)
     names = {item["name"] for item in entry["cookies"]}
-    assert names == {"vc3", "route"}
+    assert names == {"vc3", "route", "_uid"}
     # 白名单外的字段不落库
     assert all("junk" not in item for item in entry["cookies"])
     assert entry["display_name"] == "刘畅"
@@ -89,3 +92,61 @@ def test_session_cookies_import_requires_account(app_client):
         json={"items": [{"name": "a", "value": "b"}]},
     )
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("action", ["clear", "password", "login", "other_window", "disable"])
+def test_expired_window_cannot_restore_a_session(app_client, account_with_session, action):
+    from app import main
+
+    key = account_with_session["id"]
+    base = f"/api/accounts/{key}"
+    endpoint = base + "/session/cookies"
+    snapshot = app_client.get(endpoint).json()
+    if action == "clear":
+        assert app_client.delete(base + "/session").status_code == 200
+    elif action == "password":
+        assert app_client.patch(base, json={"password": "changed-password"}).status_code == 200
+    elif action == "login":
+        main.sessions.save(key, [{"name": "_uid", "value": "456"}], uid="456")
+    elif action == "disable":
+        assert app_client.patch(base, json={"enabled": False}).status_code == 200
+    else:
+        assert app_client.post(endpoint, json=snapshot).status_code == 200
+    current = main.sessions.browser_snapshot(key)
+    assert app_client.post(endpoint, json=snapshot).status_code == 409
+    assert main.sessions.browser_snapshot(key) == current
+
+
+@pytest.mark.parametrize("uids", [[], ["999"], ["456", "999"]])
+def test_validation_requires_matching_identity(app_client, account_with_session, uids):
+    endpoint = f"/api/accounts/{account_with_session['id']}/session/cookies"
+    old = app_client.get(endpoint).json()
+    items = [{"name": "other", "value": "unrelated"}]
+    items.extend({"name": "_uid", "value": uid} for uid in uids)
+    response = app_client.post(endpoint, json={**old, "items": items})
+    assert response.status_code == 409
+    assert app_client.get(endpoint).json() == old
+
+
+def test_window_revision_is_specific_to_one_account(app_client, account_with_session):
+    from app import main
+
+    other = accounts.create_account("13800009998", "test-password")
+    main.sessions.save(other["id"], [{"name": "_uid", "value": "456"}], uid="456")
+    snapshot = app_client.get(f"/api/accounts/{account_with_session['id']}/session/cookies").json()
+    endpoint = f"/api/accounts/{other['id']}/session/cookies"
+    assert app_client.post(endpoint, json=snapshot).status_code == 409
+    assert app_client.post(endpoint, json={"items": snapshot["items"]}).status_code == 409
+
+
+@pytest.mark.parametrize("extra", [
+    {"expires": 1}, {"path": "relative"}, {"value": ["not a string"]},
+    {"value": "secret\nvalue"}, {"domain": "invalid.chaoxing.com.other.invalid"},
+])
+def test_validation_rejects_invalid_cookies_without_partial_write(app_client, account_with_session, extra):
+    endpoint = f"/api/accounts/{account_with_session['id']}/session/cookies"
+    old = app_client.get(endpoint).json()
+    cookie = {"name": "other", "value": "private", **extra}
+    response = app_client.post(endpoint, json={**old, "items": [*old["items"], cookie]})
+    assert response.status_code == 400
+    assert app_client.get(endpoint).json() == old

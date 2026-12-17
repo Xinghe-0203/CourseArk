@@ -20,22 +20,21 @@ tests/conftest.py 会整体替换本模块上的 db/hub/manager/sessions——�
 import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import errors
-from .log_redaction import redact, redact_data
+from courseark.redaction import redact, redact_data
 
 from . import (accounts, events, narrative, paths,
                question_bank_manager, session_service, settings, sync_service)
+from .local_http import LocalHttp
 from .database import Database
 from .task_manager import TaskManager
 from .task_model import (ACTIVE_STATES, FEATURE_LABELS, TERMINAL_STATES,
@@ -62,11 +61,13 @@ class _Lazy:
         self._factory = factory
         self._name = name
         self._instance = None
+        self._lock = threading.Lock()
 
     def _get(self):
-        if self._instance is None:
-            self._instance = self._factory()
-        return self._instance
+        with self._lock:
+            if self._instance is None:
+                self._instance = self._factory()
+            return self._instance
 
     def __getattr__(self, item):
         # 仅当常规属性查找失败时才会走到这里
@@ -74,8 +75,9 @@ class _Lazy:
 
     def reset(self):
         """释放实例，下次访问时重建（测试或数据目录切换时使用）"""
-        instance, self._instance = self._instance, None
-        return instance
+        with self._lock:
+            instance, self._instance = self._instance, None
+            return instance
 
 
 db = _Lazy(Database, "db")
@@ -106,20 +108,6 @@ class PresetCreate(BaseModel):
     id: str = Field(default="", max_length=64)
     name: str = Field(min_length=1, max_length=64)
     params: dict = Field(default_factory=dict)
-
-
-class QuestionBankImport(BaseModel):
-    content: str = Field(min_length=1)
-    format: str = "json"
-    overwrite: bool = False
-    preview_only: bool = False
-
-
-class QuestionBankImportPath(BaseModel):
-    """按服务器本地路径导入题库（例如源 CLI 的 data/question_bank.db）"""
-    path: str = Field(default="", max_length=1024)
-    overwrite: bool = False
-    preview_only: bool = False
 
 
 class TaskTargetModel(BaseModel):
@@ -168,14 +156,14 @@ class HistoryCleanupRequest(BaseModel):
     feature: str = ""
     q: str = ""
     older_than_days: float = Field(default=0, ge=0, le=3650)
-    before: float = Field(default=0, ge=0)
+    before: float = Field(default=0, ge=0, allow_inf_nan=False)
     keep_latest: int = Field(default=0, ge=0, le=100)
     preview: bool = False
 
 
 class ScheduleRequest(BaseModel):
     """定时开始：Unix 时间戳（秒）；null 或 0 表示取消定时、按排队顺序执行"""
-    not_before: float | None = None
+    not_before: float | None = Field(default=None, allow_inf_nan=False)
 
     @field_validator("not_before")
     @classmethod
@@ -198,35 +186,48 @@ class LLMTestRequest(BaseModel):
 # 应用
 # ============================================================
 
+def _import_legacy_data():
+    """只有用户指定旧数据目录时才在启动阶段读取旧配置和题库。"""
+    if not os.environ.get("AUTOCXWEBUI_SOURCE_CLI_DIR", "").strip():
+        return
+    try:
+        question_bank_manager.import_from_source_once()
+    except Exception as exc:
+        _logger.warning("导入旧题库失败，已保留本机数据。%s", redact(str(exc)))
+    try:
+        imported = settings.import_from_source_config(only_empty=True)
+        if imported.get("imported"):
+            _logger.info("已从旧配置导入 %s 项设置", imported.get("count"))
+    except Exception as exc:
+        _logger.warning("导入旧配置失败，已保留本机设置。%s", redact(str(exc)))
+
+
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
-        # 首次启动：把源 CLI 的题库与配置一次性导入到 WebUI 数据目录
-        # 两者都只读源文件，且只填充空缺、不覆盖用户已保存的设置。
-        # 任何一步失败都不阻止服务启动，但必须写日志（以前是静默吞掉）。
-        try:
-            question_bank_manager.import_from_source_once()
-        except Exception:
-            _logger.warning("启动时导入源 CLI 题库失败", exc_info=True)
-        try:
-            imported = settings.import_from_source_config(only_empty=True)
-            if imported.get("imported"):
-                _logger.info("已从源 CLI 配置导入 %s 项设置", imported.get("count"))
-        except Exception:
-            _logger.warning("启动时导入源 CLI 配置失败", exc_info=True)
-        # 运行时长从服务真正启动算起（/api/health 与环境自检展示用）
+        _import_legacy_data()
         app.state.started_at = time.time()
+        cancel = threading.Event()
+        app.state.cancel_startup = cancel
         manager.start()
-        # v2.2.1：启动后后台同步已登录账号，解决课程列表一直 0/0 任务点。
-        # 线程为 daemon 且不参与启动等待；测试可用 AUTOCXWEBUI_DISABLE_AUTO_SYNC=1 关闭。
-        _start_auto_sync()
+        thread = None
         try:
+            thread = _start_auto_sync(cancel)
             yield
         finally:
-            manager.shutdown()
+            cancel.set()
+            manager.request_shutdown()
             sync_service.shutdown()
+            if thread is not None:
+                thread.join(timeout=3)
+            manager.shutdown()
             sessions.shutdown()
+            settings.close()
             db.close()
+            # 同进程重新创建服务时不沿用已关闭的连接、浏览器或队列。
+            for resource in (manager, sessions, hub, db):
+                if isinstance(resource, _Lazy):
+                    resource.reset()
 
     app = FastAPI(title="CourseArk", docs_url="/api/docs", openapi_url="/api/openapi.json",
                   lifespan=lifespan)
@@ -234,13 +235,11 @@ def create_app() -> FastAPI:
     app.state.started_at = time.time()
 
     errors.install(app)
-    _guard_cross_site_mutations(app)
+    app.add_middleware(LocalHttp)
     _mount_static(app)
     _register_routes(app)
     return app
 
-
-LOCAL_PAGE_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 AUTO_SYNC_DISABLE_ENV = "AUTOCXWEBUI_DISABLE_AUTO_SYNC"
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -264,55 +263,37 @@ def _auto_sync_enabled() -> bool:
     return bool(value)
 
 
-def _auto_sync_accounts():
-    """后台串行同步登录状态为 ok 的账号；失败只写任务事件，不影响启动"""
+def _auto_sync_accounts(cancel=None):
+    """启动时只串行同步已启用、已登录且空闲的账号。"""
     try:
-        account_list = accounts.list_accounts(public=False)
-    except Exception:
-        _logger.warning("启动自动同步：读取账号列表失败", exc_info=True)
+        profiles = accounts.list_accounts()
+    except Exception as exc:
+        _logger.warning("启动自动同步无法读取账号列表。%s", redact(str(exc)))
         return
-    for account in account_list:
-        account_id = str(account.get("id") or "")
-        if not account_id or account.get("login_state") != "ok":
+    for account in profiles:
+        if cancel is not None and cancel.is_set():
+            return
+        key = str(account.get("id") or "")
+        if not key or not account.get("enabled", True) or account.get("login_state") != "ok":
             continue
         try:
-            if sync_service.is_syncing(account_id):
-                continue
-        except Exception:
-            _logger.warning("启动自动同步：检查账号 %s 同步状态失败", account_id, exc_info=True)
-            continue
-        try:
-            sync_service.sync_account(db, hub, account_id, blocking=True)
+            if not sync_service.is_syncing(key):
+                sync_service.sync_account(db, hub, key, blocking=True, cancel=cancel)
         except Exception as exc:
-            _logger.warning("启动自动同步账号 %s 失败：%s", account_id, exc)
-            db.add_event("", account_id, "sync_failed",
-                         f"启动自动同步失败：{exc}", level="error", stage="sync")
+            if cancel is not None and cancel.is_set():
+                return
+            message = redact(f"启动自动同步失败：{exc}")
+            _logger.warning("账号 %s %s", key, message)
+            db.add_event("0", key, "sync_failed", message, level="error", stage="sync")
 
 
-def _start_auto_sync():
-    """按设置启动自动同步守护线程；未启用时返回 None（便于测试断言）"""
+def _start_auto_sync(cancel=None):
     if not _auto_sync_enabled():
         return None
-    thread = threading.Thread(target=_auto_sync_accounts,
+    thread = threading.Thread(target=_auto_sync_accounts, args=(cancel,),
                               name="courseark-auto-sync", daemon=True)
     thread.start()
     return thread
-
-
-def _guard_cross_site_mutations(app: FastAPI):
-    """只接受本机页面的写请求，阻止跨站网页向本机服务盲发操作。"""
-
-    @app.middleware("http")
-    async def reject_cross_site_mutations(request: Request, call_next):
-        if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            origin = request.headers.get("origin")
-            if origin:
-                parsed = urlsplit(origin)
-                if parsed.scheme not in {"http", "https"} or parsed.hostname not in LOCAL_PAGE_HOSTS:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": "仅接受来自本机页面的请求", "code": "forbidden"})
-        return await call_next(request)
 
 
 def _register_routes(app: FastAPI):
@@ -331,26 +312,6 @@ def _register_routes(app: FastAPI):
 # 视图与工具
 # ============================================================
 
-def _import_db_path(db_path: str, overwrite: bool, preview_only: bool) -> dict:
-    """按路径导入题库文件，统一错误转换为 HTTP 响应"""
-    try:
-        if preview_only:
-            records = question_bank_manager.read_db_records(db_path)
-            preview = question_bank_manager.preview_records(records)
-            preview["current_total"] = question_bank_manager._count_rows()
-            return preview
-        return question_bank_manager.import_from_db_file(db_path, overwrite=overwrite)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail=f"文件不存在: {db_path}")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=f"读取失败: {exc}")
-    except sqlite3.Error as exc:
-        # 不是题库的 .db（例如别的应用的数据库）或文件已损坏
-        raise HTTPException(status_code=400, detail=f"无法读取该题库文件，请确认它是 AutoChaoxingCLI 导出的题库：{exc}")
-
-
 def _control(action, task_id: str):
     try:
         return _task_view(action(task_id))
@@ -364,11 +325,11 @@ def _control(action, task_id: str):
 
 
 def _json(text, default=None):
-    try:
-        value = json.loads(text or "{}")
-        return value if value is not None else (default or {})
-    except ValueError:
-        return default if default is not None else {}
+    """持久化的参数、统计和事件载荷均为对象。损坏的字段不影响其他记录展示。"""
+    from courseark.protocol import decode_object
+
+    value = decode_object(text)
+    return value if value is not None else (default if default is not None else {})
 
 
 # 恢复未完成单元时最多扫描的 work_result 事件条数
@@ -426,7 +387,7 @@ def _unfinished_units_batch(rows: list) -> dict:
             after[task_id] = int(plan.get("id") or 0)
         except (TypeError, ValueError):
             after[task_id] = 0
-    results = db.events_after_batch(targets, after, "work_result", WORK_EVENT_LIMIT)
+    results = db.events_after_batch(list(plans), after, "work_result", WORK_EVENT_LIMIT)
     return {task_id: _unfinished_units_from_plan(task_id, plans.get(task_id), results.get(task_id))
             for task_id in targets}
 
@@ -465,6 +426,7 @@ def _task_view(row: dict, precomputed: dict = None, batch: dict = None) -> dict:
     return {
         "id": row["id"],
         "run_id": row.get("run_id"),
+        "retry_of": row.get("retry_of"),
         "account_id": row["account_id"],
         "account_label": row.get("account_label", ""),
         "course_id": row.get("course_id", ""),
@@ -476,7 +438,7 @@ def _task_view(row: dict, precomputed: dict = None, batch: dict = None) -> dict:
         "status": status,
         "stage": row.get("stage", ""),
         "pid": row.get("pid"),
-        "params": _json(row.get("params_json")),
+        "params": redact_data(_json(row.get("params_json"))),
         "stats": stats,
         "progress": summarize(work),
         # v2.2.1：从 work_plan/work_result 事件恢复的未完成任务点数；无计划事件为 None
@@ -487,7 +449,7 @@ def _task_view(row: dict, precomputed: dict = None, batch: dict = None) -> dict:
         # 定时开始时间（Unix 秒）；None 表示未设置
         "not_before": row.get("not_before") or None,
         # 所属批次的备注（用户创建任务时填写）
-        "run_note": (batch.get("notes") or {}).get(row.get("run_id") or "") or "",
+        "run_note": redact((batch.get("notes") or {}).get(row.get("run_id") or "")),
         # 排队中任务的位次与等待原因：{position, reason, label}；非排队任务为 None
         "queue": (batch.get("queue") or {}).get(row["id"]),
         "created_at": row.get("created_at"),
@@ -564,16 +526,17 @@ def _task_exam_view(row: dict, stats: dict) -> dict:
     return {
         "title": str(unit.get("name") or "") or "考试",
         "exam_id": exam_id,
-        "url": url,
+        "url": redact(url),
         # already_done / detail 由 exam_room_url 的「平台已交卷」分支写入
         "already_done": bool(unit.get("already_done")),
         "detail": str(unit.get("detail") or ""),
     }
 
 
-def _completed_view(row: dict, answers: list = None, batch: dict = None) -> dict:
+def _completed_view(row: dict, answers: list = None, batch: dict = None,
+                    precomputed: dict = None) -> dict:
     """已完成任务视图：在任务视图上补充耗时、逐题汇总、结果说明与考试信息"""
-    view = _task_view(row, batch=batch)
+    view = _task_view(row, precomputed, batch)
     stats = view.get("stats") or {}
     if answers is None:
         answers = _task_answers(row["id"])
@@ -774,7 +737,15 @@ def _live_eta(row: dict, unit, activity_at, elapsed: int):
     return None, None
 
 
-def _live_view(row: dict):
+def _live_views(rows):
+    active = [row for row in rows if row["status"] in LIVE_STATUSES and row.get("started_at")]
+    ids = [row["id"] for row in active]
+    business = db.latest_events_batch(ids, LIVE_EVENT_LIMIT, business=True)
+    recent = db.latest_events_batch(ids, LIVE_EVENT_LIMIT * 2)
+    return {row["id"]: _live_view(row, business[row["id"]], recent[row["id"]]) for row in active}
+
+
+def _live_view(row: dict, business_rows=None, recent_rows=None):
     """
     运行中快照：最近动作、已用时、当前项进度与预计剩余
 
@@ -790,9 +761,10 @@ def _live_view(row: dict):
     else:
         elapsed = int(max(0, now - float(started)))
 
-    business_rows = db.list_events(row["id"], limit=LIVE_EVENT_LIMIT,
-                                   latest=True, business=True)
-    recent_rows = db.list_events(row["id"], limit=LIVE_EVENT_LIMIT * 2, latest=True)
+    if business_rows is None:
+        business_rows = db.list_events(row["id"], limit=LIVE_EVENT_LIMIT, latest=True, business=True)
+    if recent_rows is None:
+        recent_rows = db.list_events(row["id"], limit=LIVE_EVENT_LIMIT * 2, latest=True)
     activity, activity_at = "", float(started)
     # 「当前动作」取「最近一条业务事件」与「最近一条播放/进度事件」中更新的一条：
     # 长视频一播十分钟只发进度事件，以前这里会一直停在上一段业务结果上——
@@ -869,7 +841,7 @@ def _preset_view(row: dict) -> dict:
     return {
         "id": row["id"],
         "name": row["name"],
-        "params": _json(row.get("params_json")),
+        "params": redact_data(_json(row.get("params_json"))),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }

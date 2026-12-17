@@ -17,4 +17,18 @@ function externalHttpUrl(candidateUrl) {
   }
 }
 
-module.exports = { isInternalNavigation, externalHttpUrl };
+function isExamPage(candidateUrl) {
+  if (typeof candidateUrl !== "string" || /[\s\\]/.test(candidateUrl)) return false;
+  try {
+    const url = new URL(candidateUrl);
+    return url.protocol === "https:" && !url.username && !url.password && !url.port &&
+      /^(?:[a-z0-9-]+\.)*chaoxing\.com$/i.test(url.hostname) &&
+      /^\/exam-ans\/exam\/test\/reVersionTestStartNew\/?$/.test(url.pathname) &&
+      ["courseId", "classId", "tId", "id", "enc"].every((key) =>
+        url.searchParams.getAll(key).length === 1 && url.searchParams.get(key).trim());
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { isInternalNavigation, externalHttpUrl, isExamPage };

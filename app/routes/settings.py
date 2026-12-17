@@ -19,7 +19,7 @@ def get_settings():
     data["features"] = [{"key": key, "label": FEATURE_LABELS[key]}
                         for key in FEATURE_LABELS]
     data["storage"] = {**data.get('storage', {}), **settings.storage_info()}
-    data["source_config"] = settings.source_config_info()
+    data["source_config"] = settings.source_config_info(inspect_content=False)
     return data
 
 

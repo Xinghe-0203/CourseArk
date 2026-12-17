@@ -36,8 +36,6 @@ export const state = reactive({
   busy: new Set<string>(),
   detailTaskId: "",
   createPrefill: null as CreatePrefill | null,
-  /** 桌面验证窗捕获到、等待下一次新建考试任务使用的答题页地址 */
-  capturedExamUrl: "",
 });
 
 export function isBusy(key: string): boolean {
@@ -154,16 +152,13 @@ export async function controlTask(
   operation: ControlOperation,
   options: { quiet?: boolean } = {},
 ): Promise<boolean> {
+  const openedBefore = state.detailTaskId;
   const key = `${operation}-${task.id}`;
   if (state.busy.has(key)) return false;
   state.busy.add(key);
   try {
-    // 「重新执行 / 已结束任务继续」会新建一个任务：把详情抽屉切到新任务，
-    // 否则界面还停在旧任务的「未完成部分」上，看起来像点了没生效。
-    // 新任务创建成功后再删掉旧任务：失败原因、未完成项与日志不再留在列表里。
+    // 重试只切换到新任务，历史执行和日志由用户单独清理。
     let created: Task | null = null;
-    let cleanupFailed = false;
-    let cleanupError = "";
     if (operation === "delete") await api.tasks.remove(task.id);
     else if (operation === "retry") {
       const result = await api.tasks.retry(task.id);
@@ -172,33 +167,19 @@ export async function controlTask(
       const result = await api.tasks.resume(task.id);
       if (result?.new_task_id && result.id !== task.id) created = result;
     } else await api.tasks[operation](task.id);
-    if (created) {
-      try {
-        await api.tasks.remove(task.id);
-      } catch (exc) {
-        // 旧任务已不存在（404）视为已清理；其它失败只提示，不挡住新任务
-        if (!(exc instanceof ApiError && exc.status === 404)) {
-          cleanupFailed = true;
-          cleanupError = describeError(exc);
-        }
-      }
-    }
     if (operation === "delete" && state.detailTaskId === task.id) closeTaskDetail();
     await refresh();
     if (created) {
       if (!options.quiet) {
-        if (cleanupFailed) {
-          toast.warning(`${operation === 'retry' ? '已重新执行' : '已继续执行'}，但旧任务记录未能删除`, {
-            detail: cleanupError,
-            duration: 7000,
-          });
-        } else {
-          toast.success(operation === "retry" ? "已重新执行" : "已继续执行", {
-            detail: "原任务的错误记录已删除，已打开新任务的详情",
-          });
-        }
+        const title = created.retry_reused ? "已打开相同参数的现有任务"
+          : operation === "retry" ? "已重新执行" : "已继续执行";
+        toast.success(title, {
+          detail: created.retry_of === task.id
+            ? "可在当前详情中查看原任务日志"
+            : "原任务及日志已保留，可在「已结束」里查看",
+        });
       }
-      openTaskDetail(created.id);
+      if (state.detailTaskId === openedBefore) openTaskDetail(created.id);
     } else if (!options.quiet) {
       toast.success(`已${CONTROL_LABELS[operation]}`);
     }
@@ -224,25 +205,13 @@ export async function bulkControl(
   try {
     const result = await api.tasks.control({ operation, task_ids: taskIds });
     const label = CONTROL_LABELS[operation];
-    // 重新执行/已结束任务继续会建新任务；把被替换的旧任务一并删掉
-    const replacedIds = result.items
-      .filter((item) => item.ok && item.new_task_id && item.new_task_id !== item.id)
-      .map((item) => item.id);
-    let cleanupFailed = false;
-    if (replacedIds.length) {
-      try {
-        await api.tasks.cleanup({ task_ids: replacedIds });
-      } catch {
-        cleanupFailed = true;
-      }
-    }
+    const retried = result.items.some((item) => item.ok && item.new_task_id && item.new_task_id !== item.id);
     if (result.accepted) {
+      const reused = result.items.filter((item) => item.ok && item.retry_reused).length;
       toast.success(`已对 ${result.accepted} 个任务执行「${label}」`, {
-        detail: replacedIds.length ? "原任务的错误记录已删除" : "",
+        detail: reused ? `其中 ${reused} 个已有相同参数的任务，未重复排队`
+          : retried ? "原任务及日志已保留，可在「已结束」里查看" : "",
       });
-    }
-    if (cleanupFailed) {
-      toast.warning("新任务已创建，但有旧任务记录未能删除", { duration: 7000 });
     }
     if (result.rejected) {
       const reasons = result.items

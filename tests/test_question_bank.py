@@ -153,12 +153,10 @@ def test_delete_by_hash(sandbox):
 
 def test_hit_rate_is_lookup_based_not_question_based(sandbox):
     """命中率必须是 命中/查询，不能是 命中次数/题目数（后者会超过 100%）"""
-    from core.config import Config
-    Config._data = Config._default_config()
     bank._connect().close()
 
     import os as _os
-    from utils.question_bank import QuestionBank
+    from courseark.answers.cache import QuestionBank
 
     worker_bank = QuestionBank(db_path=paths.QUESTION_BANK_FILE)
     try:

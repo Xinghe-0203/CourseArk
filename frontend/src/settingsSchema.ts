@@ -291,7 +291,7 @@ export const sections: SectionDef[] = [
   {
     key: "backup",
     title: "备份与迁移",
-    subtitle: "导出/导入设置；从源 CLI 只读导入配置",
+    subtitle: "导出、恢复设置和迁移旧版配置",
     icon: Save,
     fields: [],
     extras: ["backup"],

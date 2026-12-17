@@ -10,14 +10,13 @@ const CURSOR_KEY = "courseark.lastEventId";
 
 let stream: EventSource | null = null;
 let lastEventId = 0;
-let lastSeen = 0;
 let handlers: EventHandler[] = [];
 let stateHandlers: StateHandler[] = [];
 let online = false;
 
 try {
-  lastEventId = Number(sessionStorage.getItem(CURSOR_KEY) || 0) || 0;
-  lastSeen = lastEventId;
+  const saved = Number(sessionStorage.getItem(CURSOR_KEY));
+  if (Number.isSafeInteger(saved) && saved > 0) lastEventId = saved;
 } catch {
   lastEventId = 0;
 }
@@ -56,24 +55,30 @@ export function onConnectionState(handler: StateHandler): () => void {
 
 export function connectStream() {
   if (stream) return;
-  const cursor = lastEventId > 0 ? `?last_event_id=${lastEventId}` : "";
-  stream = new EventSource(`/api/events/stream${cursor}`);
-  stream.onopen = () => emitState(true);
-  stream.onerror = () => emitState(false);
-  stream.onmessage = (message) => {
-    const id = Number(message.lastEventId) || 0;
-    // 重连时服务端会补发游标之后的持久事件；同一 id 只处理一次
-    if (id && id <= lastSeen) return;
-    if (id) {
-      lastSeen = Math.max(lastSeen, id);
-      lastEventId = lastSeen;
-      persistCursor();
-    }
+  const query = lastEventId > 0 ? "last_event_id=" + lastEventId : "tail=100";
+  const connection = new EventSource("/api/events/stream?" + query);
+  stream = connection;
+  connection.onopen = () => {
+    if (stream === connection) emitState(true);
+  };
+  connection.onerror = () => {
+    if (stream === connection) emitState(false);
+  };
+  connection.onmessage = (message) => {
+    if (stream !== connection) return;
     let data: ServerEvent;
     try {
       data = JSON.parse(message.data) as ServerEvent;
     } catch {
       return;
+    }
+    if (!data || typeof data.event !== "string") return;
+    // 没有 id 行的临时事件会继承上一条的 lastEventId，应以消息正文为准。
+    const id = Number(data.id ?? message.lastEventId);
+    if (!Number.isSafeInteger(id) || id < 0 || (id > 0 && id <= lastEventId)) return;
+    if (id) {
+      lastEventId = id;
+      persistCursor();
     }
     for (const handler of handlers) {
       try {

@@ -97,8 +97,8 @@ def main():
         paths.WORKER_RUNNER = os.path.join(sandbox, "mock_worker.py")
         with open(paths.WORKER_RUNNER, "w", encoding="utf-8") as handle:
             handle.write('''import json, sys, os
-with open(sys.argv[1], encoding="utf-8") as f:
-    task = json.load(f)
+assert sys.argv[1] == "task"
+task = json.load(sys.stdin)
 for event, message, stage, level in [
     ("worker_started", "本地测试进程已启动", "boot", "info"),
     ("login_started", "本地测试登录边界", "login", "info"),

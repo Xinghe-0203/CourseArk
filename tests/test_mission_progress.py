@@ -1,10 +1,10 @@
-"""任务点进度解析（models.course.parse_mission_progress）的单元测试。
+"""任务点进度解析（courseark.platform.course.parse_mission_progress）的单元测试。
 
 真实页面把「已完成任务点: 109/125」放在 h2 的文本节点里、只把 109 放进 span，
 旧实现只读 span 得到 109/0，前端因此显示 0/0。这里用合成 HTML 覆盖几种布局。
 """
 
-from models.course import Course
+from courseark.platform.course import Course
 
 
 def test_span_only_number_with_ratio_in_h2_text():

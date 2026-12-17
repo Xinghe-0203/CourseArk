@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import {
   History,
@@ -94,7 +94,14 @@ function readTab(): Tab {
   return (tabs.find((item) => item.key === value)?.key || "active") as Tab;
 }
 
-async function load() {
+let requestVersion = 0;
+onUnmounted(() => {
+  requestVersion += 1;
+  if (searchTimer) clearTimeout(searchTimer);
+});
+
+async function load(): Promise<void> {
+  const version = ++requestVersion;
   loading.value = true;
   try {
     const def = tabDef();
@@ -105,17 +112,23 @@ async function load() {
       feature: feature.value || undefined,
       q: keyword.value.trim() || undefined,
       include_live: tab.value === "active" ? 1 : undefined,
-      offset: def.key === "active" || def.key === "issues" ? 0 : offset.value,
+      actionable: def.key === "issues" || undefined,
+      offset: offset.value,
     };
     const data = await api.tasks.list(params);
+    if (version !== requestVersion) return;
+    if (!data.items.length && offset.value > 0 && data.total <= offset.value) {
+      offset.value = Math.max(0, Math.floor((data.total - 1) / def.limit) * def.limit);
+      return load();
+    }
     items.value = data.items;
     total.value = data.total;
     error.value = "";
     selected.value = selected.value.filter((id) => data.items.some((task) => task.id === id));
   } catch (exc) {
-    error.value = describeError(exc);
+    if (version === requestVersion) error.value = describeError(exc);
   } finally {
-    loading.value = false;
+    if (version === requestVersion) loading.value = false;
   }
 }
 
@@ -335,7 +348,7 @@ function clearFilters() {
         @toggle="toggle"
         @toggle-all="toggleAll"
       />
-      <div v-if="tab === 'done' || tab === 'all'" style="padding: 0 12px">
+      <div v-if="total > tabDef().limit" style="padding: 0 12px">
         <Pagination :total="total" :limit="tabDef().limit" :offset="offset" unit="条" @change="changePage" />
       </div>
       <div v-if="loading && items.length" class="row small muted" style="padding: 6px 14px">

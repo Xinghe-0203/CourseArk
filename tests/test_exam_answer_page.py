@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from core import exam_answer_page as page
+from courseark.content import exam_answer_page as page
 
 URL = ("https://mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew?"
        "courseId=244694077&classId=151670988&tId=11021171&id=171477623&p=1&tag=1"

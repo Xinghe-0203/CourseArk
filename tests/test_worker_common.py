@@ -8,9 +8,9 @@ import time
 
 import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from worker import common  # noqa: E402
+from worker import common
+from courseark.config import job_options
+from courseark.context import current
 
 
 # ============================================================
@@ -28,7 +28,7 @@ def _base_job(**extra):
 
 
 def test_task_profile_defaults():
-    config = common.build_base_config(_base_job(
+    config = job_options(_base_job(
         params={"video": {}, "answer": {}, "advanced": {}},
         llm={},
         question_bank_path="q.db",
@@ -49,11 +49,11 @@ def test_task_profile_defaults():
     assert config["advanced"]["retry_delay"] == 5
     assert config["advanced"]["learn_count_dwell"] == 30
     assert config["advanced"]["rotate_ua"] is True
-    assert config["account"]["phone"] == "13800000000"
+    assert "account" not in config and "secret" not in str(config)
 
 
 def test_task_profile_params_override():
-    config = common.build_base_config(_base_job(
+    config = job_options(_base_job(
         params={"video": {"max_workers": 2, "mode": "instant"},
                 "answer": {"mode": "manual"},
                 "advanced": {"request_delay": 2.5}},
@@ -69,7 +69,7 @@ def test_task_profile_params_override():
 
 def test_session_profile_rotate_ua_false():
     """session 的 rotate_ua=False 是有意设计（Cookie/UA 稳定），必须保留"""
-    config = common.build_base_config(_base_job(question_bank_path=""), profile="session")
+    config = job_options(_base_job(question_bank_path=""), profile="session")
     assert config["advanced"]["rotate_ua"] is False
     assert config["advanced"]["request_delay"] == 0.5
     assert config["advanced"]["request_delay_jitter"] == 0.2
@@ -84,7 +84,7 @@ def test_session_profile_rotate_ua_false():
 
 def test_sync_catalog_profiles():
     for profile in ("sync", "catalog"):
-        config = common.build_base_config(_base_job(), profile=profile)
+        config = job_options(_base_job(), profile=profile)
         assert config["advanced"]["request_delay"] == 1.0
         assert config["advanced"]["max_retries"] == 2
         assert config["advanced"]["rotate_ua"] is True
@@ -94,7 +94,7 @@ def test_sync_catalog_profiles():
 
 def test_unknown_profile_raises():
     with pytest.raises(ValueError):
-        common.build_base_config(_base_job(), profile="nope")
+        job_options(_base_job(), profile="nope")
 
 
 # ============================================================
@@ -170,8 +170,7 @@ def test_terminate_gracefully_already_exited():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX 路径")
-def test_terminate_gracefully_posix(monkeypatch):
-    monkeypatch.setattr(common.os, "name", "linux")
+def test_terminate_gracefully_posix():
     proc = _spawn_sleeper()
     common.terminate_gracefully(proc, 1.0)
     assert proc.poll() is not None
@@ -182,11 +181,11 @@ def test_terminate_gracefully_posix(monkeypatch):
 # ============================================================
 
 def test_graceful_exit_event_is_threading_event():
-    assert isinstance(common.graceful_exit, threading.Event)
-    assert not common.graceful_exit.is_set()
-    common.graceful_exit.set()
-    assert common.graceful_exit.is_set()
-    common.graceful_exit.clear()
+    assert isinstance(current().stopped, threading.Event)
+    assert not current().stopped.is_set()
+    current().stopped.set()
+    assert current().stopped.is_set()
+    current().stopped.clear()
 
 
 # ============================================================
@@ -202,41 +201,41 @@ class _BrokenStream:
 
 
 def test_eventsink_fail_counter_sets_graceful_exit():
-    from core import runtime
+    from courseark import runtime
 
-    runtime.graceful_exit.clear()
+    current().stopped.clear()
     sink = runtime.EventSink(task_id="t", stream=_BrokenStream())
     for _ in range(runtime.EventSink.FAIL_LIMIT - 1):
         sink.emit("log", "x")
-        assert not runtime.graceful_exit.is_set()
+        assert not current().stopped.is_set()
     sink.emit("log", "x")  # 第 FAIL_LIMIT 次
-    assert runtime.graceful_exit.is_set()
-    runtime.graceful_exit.clear()
+    assert current().stopped.is_set()
+    current().stopped.clear()
 
 
 def test_eventsink_success_resets_counter():
-    from core import runtime
+    from courseark import runtime
     import io
 
-    runtime.graceful_exit.clear()
+    current().stopped.clear()
     sink_ok = runtime.EventSink(task_id="t", stream=io.StringIO())
     sink_bad = runtime.EventSink(task_id="t", stream=_BrokenStream())
     sink_bad.emit("log", "x")  # bad 失败第 1 次（count=1）
     sink_ok.emit("log", "ok")  # 成功只清零自己的计数，不影响 bad
     sink_bad.emit("log", "x")  # bad 失败第 2 次（count=2，未达上限）
-    assert not runtime.graceful_exit.is_set()
+    assert not current().stopped.is_set()
     sink_bad.emit("log", "x")  # bad 失败第 3 次（count=3）→ 置位
-    assert runtime.graceful_exit.is_set()
-    runtime.graceful_exit.clear()
+    assert current().stopped.is_set()
+    current().stopped.clear()
 
 
 def test_runtime_sleep_raises_on_graceful_exit(monkeypatch):
-    from core import runtime
+    from courseark import runtime
 
-    monkeypatch.setattr(runtime, "_control", None)
-    runtime.graceful_exit.set()
+    current().control = None
+    current().stopped.set()
     with pytest.raises(runtime.StopRequested):
         runtime.sleep(5)
     with pytest.raises(runtime.StopRequested):
         runtime.checkpoint()
-    runtime.graceful_exit.clear()
+    current().stopped.clear()

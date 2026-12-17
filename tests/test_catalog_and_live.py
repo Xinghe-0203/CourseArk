@@ -221,6 +221,9 @@ def test_catalog_runner_stdout_parser(app_client, monkeypatch, sandbox):
     """直接验证子进程 stdout 的 catalog_result / catalog_failed 解析"""
     class FakeProcess:
         def __init__(self, stdout):
+            import io
+            self.stdin = io.BytesIO()
+            self.returncode = 0
             self.stdout = stdout
 
         def communicate(self, timeout=None):

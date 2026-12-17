@@ -61,8 +61,10 @@ test("startBackend launches Python and waits for matching health", async () => {
   }));
 
   assert.equal(launch.executable, "python.exe");
-  assert.equal(launch.args[0], path.join("C:/app", "run.py"));
-  assert.deepEqual(launch.args.slice(1), ["--host", "127.0.0.1", "--port", "18848"]);
+  assert.deepEqual(launch.args, [
+    "-B", "-u", "-X", "utf8", path.join("C:/app", "run.py"),
+    "--host", "127.0.0.1", "--port", "18848",
+  ]);
   assert.equal(launch.spawnOptions.cwd, "C:/app");
   assert.equal(launch.spawnOptions.env.AUTOCXWEBUI_DATA_DIR, "C:/user-data");
   assert.equal(launch.spawnOptions.env.AUTOCXWEBUI_SHUTDOWN_TOKEN, "test-token");

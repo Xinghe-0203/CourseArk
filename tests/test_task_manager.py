@@ -331,11 +331,13 @@ def test_force_stop_after_grace_period(manager, monkeypatch):
     handle.stop_requested_at = time.time() - 999  # 已超过宽限时间
     settings.save({"scheduler": {"stop_grace_seconds": 5}})
 
-    # v2.4.0 T1：终止契约升级为 worker/common 优雅终止阶梯——
-    # 断言阶梯被调用且进程在阶梯内被终止（FakeProcess.wait 直接返回退出码）
     calls = {}
-    monkeypatch.setattr("app.task_manager.TaskManager._terminate",
-                        lambda self, h: calls.setdefault("terminated", h.process is process))
+
+    def terminate(self, handle):
+        calls["terminated"] = handle.process is process
+        handle.process.kill()
+
+    monkeypatch.setattr("app.task_manager.TaskManager._terminate", terminate)
     # 直接走 _force_stop 验证状态落库与阶梯触发
     with manager._lock:
         manager._running[task["id"]] = handle
@@ -382,3 +384,83 @@ class _DummyThread:
 
     def join(self, timeout=None):
         return None
+
+
+def test_force_stop_waits_for_actual_exit_and_keeps_account_busy(manager, monkeypatch):
+    task = _make_task(manager.db, status="stopping")
+    process = FakeProcess(poll_value=None)
+    handle = RunningTask(task["id"], process, monitor=_DummyThread())
+    handle.stop_requested_at = time.time() - 999
+    manager._running[task["id"]] = handle
+    monkeypatch.setattr(manager, "_terminate", lambda handle: None)
+    manager._prune_finished()
+    assert manager.db.get_task(task["id"])["status"] == "stopping"
+    assert not handle.force_stopped
+    assert task["account_id"] in manager._busy_accounts()
+    manager._force_stop(handle)
+    assert len(manager.db.list_events(task["id"], event="stop_delayed")) == 1
+    monkeypatch.setattr(manager, "_terminate", lambda handle: process.kill())
+    manager._force_stop(handle)
+    assert manager.db.get_task(task["id"])["status"] == "stopped"
+
+
+def test_simultaneous_retry_reuses_one_task_and_preserves_evidence(manager):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first = _make_task(manager.db, status="failed")
+    manager.db.add_event(first["id"], first["account_id"], "log", "原任务错误")
+    ready = Barrier(12, timeout=10)
+
+    def retry(_):
+        ready.wait()
+        return manager.retry_task(first["id"])
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        attempts = list(pool.map(retry, range(12)))
+    assert len({row["id"] for row in attempts}) == 1
+    assert all(row["retry_of"] == first["id"] for row in attempts)
+    assert manager.db.count_tasks({"status": "pending"}) == 1
+    assert manager.db.list_events(first["id"])[0]["message"] == "原任务错误"
+    manager.db.set_task_status(attempts[0]["id"], "succeeded", finished=True)
+    manager.db.refresh_run_status(first["run_id"])
+    assert manager.db.get_run(first["run_id"])["status"] == "succeeded"
+    assert manager.db.count_tasks({"actionable": True}) == 0
+    assert manager.db.get_task(first["id"])["status"] == "failed"
+
+
+def test_run_insert_rolls_back_partial_batch_on_constraint_error(manager):
+    import sqlite3
+
+    task = {"id": "duplicate", "account_id": "test", "feature": "course_all"}
+    with pytest.raises(sqlite3.IntegrityError):
+        manager.db.create_run_with_tasks("failed", [task, task])
+    assert manager.db.get_run("failed") is None
+    assert manager.db.get_task(task["id"]) is None
+    # 回滚后同一连接仍可提交。
+    assert manager.db.create_task(task)["id"] == task["id"]
+    assert manager.db.get_run("failed") is None
+
+
+def test_retried_task_is_history_not_an_unresolved_issue(app_client):
+    from app import main
+
+    profile = accounts.create_account("13800007734", "test-password")
+    task = main.db.create_task({"id": "initial", "account_id": profile["id"],
+                                "course_id": "c", "feature": "exam", "status": "failed"})
+    main.db.add_event(task["id"], profile["id"], "log", "诊断信息")
+    endpoint = "/api/tasks?status=failed,interrupted&actionable=true"
+    assert app_client.get(endpoint).json()["total"] == 1
+    replacement = app_client.post("/api/tasks/initial/retry").json()
+    assert replacement["retry_of"] == "initial"
+    assert app_client.get(endpoint).json()["total"] == 0
+    main.db.set_task_status(replacement["id"], "failed", finished=True)
+    issues = app_client.get(endpoint).json()
+    assert issues["total"] == 1 and issues["items"][0]["id"] == replacement["id"]
+    assert app_client.get("/api/history").json()["total"] == 2
+    assert "诊断信息" in app_client.get("/api/tasks/initial/logs").text
+    assert app_client.delete(f"/api/accounts/{profile['id']}").status_code == 200
+    assert app_client.get(endpoint).json()["total"] == 0
+    for action in ("retry", "resume"):
+        assert app_client.post(f"/api/tasks/initial/{action}").status_code == 409
+    assert main.db.count_tasks({"status": "pending"}) == 0

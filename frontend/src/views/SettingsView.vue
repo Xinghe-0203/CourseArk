@@ -220,7 +220,7 @@ async function importFromSource() {
     const result = await api.settings.importSource(importSourceOnlyEmpty.value);
     if (result.imported) {
       await resetDraft();
-      toast.success(`已从源配置导入 ${result.count || result.applied.length} 项设置`);
+      toast.success(`已从旧版配置导入 ${result.count || result.applied.length} 项设置`);
     } else {
       toast.info(result.reason || "没有需要导入的设置");
     }
@@ -543,15 +543,15 @@ function itemIcon(item: DiagnosticItem) {
                 <span class="hint">导入是局部合并；文件里没有的字段保持本机当前值。</span>
               </div>
 
-              <div class="divider" />
+              <div v-if="state.settings.source_config?.exists" class="divider" />
 
-              <div class="field">
-                <label>从源 CLI 配置导入</label>
+              <div v-if="state.settings.source_config?.exists" class="field">
+                <label>迁移旧版配置</label>
                 <div class="row wrap">
                   <button class="btn secondary" :disabled="importingSource" @click="importFromSource">
                     <Loader2 v-if="importingSource" :size="13" class="spin" />
                     <Upload v-else :size="13" />
-                    {{ importingSource ? "导入中…" : "导入源配置" }}
+                    {{ importingSource ? "导入中…" : "导入旧版配置" }}
                   </button>
                   <label class="switch">
                     <input v-model="importSourceOnlyEmpty" type="checkbox" />
@@ -559,7 +559,7 @@ function itemIcon(item: DiagnosticItem) {
                     <span class="switch-hint">只补空缺（不覆盖我改过的值）</span>
                   </label>
                 </div>
-                <span class="hint">源 CLI 的 config.yml 只读；不会写回源目录。</span>
+                <span class="hint">仅从旧版 config.yml 读取设置，保留原文件。</span>
               </div>
             </div>
 

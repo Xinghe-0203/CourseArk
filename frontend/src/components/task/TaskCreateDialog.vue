@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import {
   AlertCircle,
   BookOpen,
@@ -15,6 +15,8 @@ import {
   Users,
 } from "lucide-vue-next";
 import { api, describeError } from "../../api";
+import { examUrlError, matchesExamSession, prefilledCourse } from "../../catalog";
+import { useCourseCatalog, type CatalogTarget } from "../../useCourseCatalog";
 import { closeCreate, loadSettings, navigate, refresh, state } from "../../store";
 import { toast } from "../../services/toast";
 import { date, featureOptions, fromLocalInput, loginState } from "../../format";
@@ -22,7 +24,7 @@ import Callout from "../ui/Callout.vue";
 import EmptyState from "../ui/EmptyState.vue";
 import ModalShell from "../ui/ModalShell.vue";
 import StatusPill from "../ui/StatusPill.vue";
-import type { AccountWorkspace, CatalogItem, CatalogResponse, Course, SelectionParams } from "../../types";
+import type { AccountWorkspace, CatalogItem, Course, SelectionParams } from "../../types";
 
 const emit = defineEmits<{ (e: "close"): void }>();
 
@@ -55,11 +57,6 @@ const presets = ref<{ id: string; name: string; params: Record<string, unknown> 
 const presetName = ref("");
 const presetId = ref("");
 
-const catalog = ref<CatalogResponse | null>(null);
-const catalogLoading = ref(false);
-const catalogError = ref("");
-const catalogSelected = ref<string[]>([]);
-
 const features = featureOptions;
 const featureLabel = computed(() => features.find((item) => item.key === feature.value)?.label || "");
 
@@ -86,18 +83,31 @@ const chosenCourses = computed(() =>
 );
 
 const exactlyOneCourse = computed(() => chosenCourses.value.length === 1);
-const needsCatalog = computed(
-  () => feature.value !== "course_all" && (scope.value === "url" || scope.value === "selected"),
-);
+const needsSingleCourse = computed(() => feature.value !== "course_all" && scope.value !== "all");
+
+watch(feature, (next) => {
+  if (next === "course_all" || (next !== "exam" && scope.value === "url")) scope.value = "all";
+});
+
+const catalogTarget = computed<CatalogTarget | null>(() => {
+  if (scope.value !== "selected" || !exactlyOneCourse.value || feature.value === "course_all") return null;
+  const { workspace, course } = chosenCourses.value[0];
+  return {
+    accountId: workspace.account.id,
+    courseId: course.course_id,
+    classId: course.class_id,
+    kind: feature.value === "exam" ? "exam" : "work",
+  };
+});
+const { catalog, catalogLoading, catalogError, catalogSelected, loadCatalog } = useCourseCatalog(catalogTarget);
 
 const scheduleStamp = computed(() => (scheduleMode.value === "later" ? fromLocalInput(scheduleAt.value) : 0));
 
 function toggleAccount(accountId: string) {
   if (selectedAccounts.value.includes(accountId)) {
+    if (state.createPrefill?.accountId === accountId) examUrl.value = "";
     selectedAccounts.value = selectedAccounts.value.filter((id) => id !== accountId);
     selectedCourses.value = selectedCourses.value.filter((key) => !key.startsWith(accountId + ":"));
-    catalog.value = null;
-    catalogSelected.value = [];
   } else {
     selectedAccounts.value = [...selectedAccounts.value, accountId];
   }
@@ -106,8 +116,6 @@ function toggleAccount(accountId: string) {
 function toggleCourse(key: string) {
   if (selectedCourses.value.includes(key)) {
     selectedCourses.value = selectedCourses.value.filter((item) => item !== key);
-    catalog.value = null;
-    catalogSelected.value = [];
   } else {
     selectedCourses.value = [...selectedCourses.value, key];
   }
@@ -132,28 +140,6 @@ function accountAllSelected(workspace: AccountWorkspace): boolean {
   );
 }
 
-async function loadCatalog(force = false) {
-  catalogError.value = "";
-  catalog.value = null;
-  catalogSelected.value = [];
-  if (!needsCatalog.value || !exactlyOneCourse.value) return;
-  const chosen = chosenCourses.value[0]!;
-  catalogLoading.value = true;
-  try {
-    catalog.value = await api.accounts.catalog(
-      chosen.workspace.account.id,
-      chosen.course.course_id,
-      feature.value === "exam" ? "exam" : "work",
-      force,
-    );
-  } catch (error) {
-    catalogError.value = describeError(error);
-    toast.error(catalogError.value);
-  } finally {
-    catalogLoading.value = false;
-  }
-}
-
 function toggleCatalogItem(id: string) {
   catalogSelected.value = catalogSelected.value.includes(id)
     ? catalogSelected.value.filter((item) => item !== id)
@@ -161,7 +147,7 @@ function toggleCatalogItem(id: string) {
 }
 
 const selectionParams = computed<SelectionParams | null>(() => {
-  if (!needsCatalog.value) return null;
+  if (!needsSingleCourse.value) return null;
   if (scope.value === "selected") return { mode: "selected", ids: catalogSelected.value };
   return { mode: "all", ids: [] };
 });
@@ -170,17 +156,19 @@ const blockReason = computed(() => {
   if (!workspaces.value.length) return "还没有可用的账号，请先在「账号」页添加账号";
   if (!selectedAccounts.value.length) return "请选择至少一个账号";
   if (!chosenCourses.value.length) return "请选择至少一门课程";
-  if (needsCatalog.value && !exactlyOneCourse.value) {
+  if (needsSingleCourse.value && !exactlyOneCourse.value) {
     return "按条目选择或按答题页地址作答时，只能选择一门课程";
   }
-  if (scope.value === "url") {
-    const url = examUrl.value.trim();
-    if (!url) return "请粘贴考试答题页地址";
-    if (!/chaoxing\.com/i.test(url) || !/reversionteststartnew/i.test(url)) {
-      return "请粘贴学习通考试答题页地址（含 reVersionTestStartNew 与 enc 参数）";
-    }
+  if (scope.value === "url" && feature.value === "exam") {
+    const { workspace, course } = chosenCourses.value[0];
+    const prefill = state.createPrefill;
+    if (prefill?.examUrl && prefill.examUrl === examUrl.value.trim() && !matchesExamSession(prefill, workspace.account))
+      return "该地址仅限验证时的账号使用，请重新验证登录";
+    const error = examUrlError(examUrl.value, course);
+    if (error) return error;
   }
-  if (scope.value === "selected" && needsCatalog.value && !catalogLoading.value) {
+  if (scope.value === "selected" && needsSingleCourse.value) {
+    if (catalogLoading.value) return "正在读取目录，请稍候";
     if (catalogError.value) return "考试/作业列表读取失败，请重试或改用「全部待做」";
     if (!catalogSelected.value.length) return "请至少勾选一项，或切换回「全部待做」";
   }
@@ -243,16 +231,6 @@ async function submit() {
   }
 }
 
-async function resolveExamUrl() {
-  const captured = state.createPrefill?.examUrl || state.capturedExamUrl;
-  if (captured) {
-    state.capturedExamUrl = "";
-    feature.value = "exam";
-    scope.value = "url";
-    examUrl.value = captured;
-  }
-}
-
 function defaultsVideo() {
   return state.settings.defaults?.video || ({} as { mode?: string; max_workers?: number; random_progress?: boolean });
 }
@@ -276,13 +254,21 @@ onMounted(async () => {
       selectedAccounts.value = [prefill.accountId];
       if (prefill.courseId) {
         const workspace = enabled.find((item) => item.account.id === prefill.accountId)!;
-        const course = workspace.courses.find((item) => item.course_id === prefill.courseId);
+        const course = prefilledCourse(workspace.courses, prefill);
         if (course) selectedCourses.value = [courseKey(workspace.account.id, course)];
       }
     } else if (enabled.length === 1) {
       selectedAccounts.value = [enabled[0]!.account.id];
     }
-    await resolveExamUrl();
+    if (prefill.examUrl) {
+      scope.value = "url";
+      const target = chosenCourses.value[0];
+      if (target && matchesExamSession(prefill, target.workspace.account)) {
+        examUrl.value = prefill.examUrl;
+      } else {
+        toast.warning("验证账号、会话或班级已变化，请核对后重新打开验证窗");
+      }
+    }
     presets.value = (await api.presets.list().catch(() => ({ items: [] }))).items;
   } catch (error) {
     loadError.value = describeError(error);
@@ -440,7 +426,7 @@ function isDone(item: CatalogItem): boolean {
               <div v-else class="course-list">
                 <label
                   v-for="course in workspace.courses"
-                  :key="course.course_id + course.class_id"
+                  :key="courseKey(workspace.account.id, course)"
                   class="course-row"
                   :class="{
                     checked: selectedCourses.includes(courseKey(workspace.account.id, course)),
@@ -455,6 +441,7 @@ function isDone(item: CatalogItem): boolean {
                     @change="toggleCourse(courseKey(workspace.account.id, course))"
                   />
                   <span class="grow ellipsis">{{ course.name }}</span>
+                  <span v-if="course.class_id" class="tiny muted nowrap">班级 {{ course.class_id }}</span>
                   <span class="tiny muted nowrap">{{ course.author }}</span>
                   <span v-if="!course.if_open" class="pill tone-muted">已关闭</span>
                   <span v-else class="tiny muted nowrap">任务点 {{ course.mission_fn }}/{{ course.mission_all }}</span>
@@ -474,7 +461,7 @@ function isDone(item: CatalogItem): boolean {
         <div class="step-title"><span class="step-no">3</span>做哪些{{ feature === "exam" ? "考试" : "作业" }}</div>
         <div class="segmented" role="group" aria-label="作答范围">
           <button :class="{ on: scope === 'all' }" @click="scope = 'all'">全部待做</button>
-          <button :class="{ on: scope === 'selected' }" @click="scope = 'selected'; loadCatalog()">
+          <button :class="{ on: scope === 'selected' }" @click="scope = 'selected'">
             选择具体条目
           </button>
           <button v-if="feature === 'exam'" :class="{ on: scope === 'url' }" @click="scope = 'url'">
@@ -513,6 +500,9 @@ function isDone(item: CatalogItem): boolean {
             <div v-if="catalogLoading" class="loading-inline"><span class="loading-dot" />正在读取列表…</div>
             <Callout v-else-if="catalogError" level="error" title="列表读取失败">{{ catalogError }}</Callout>
             <div v-else-if="catalog" class="catalog-list">
+              <Callout v-if="catalog.error" level="warning" title="刷新失败，当前显示上次的目录">
+                {{ catalog.error }}
+              </Callout>
               <div v-if="!catalog.items.length" class="callout info">
                 <span>没有待做的条目。</span>
               </div>

@@ -6,16 +6,14 @@
 - 同步失败时保留上一次课程快照，只记录错误与“课程可能过期”标记
 """
 
-import json
-import os
 import re
-import subprocess
-import sys
 import threading
 import time
 
-from . import accounts, events, paths, settings, narrative
-from .subprocess_runner import iter_lines, parse_record, spawn, stop_process, wait_exit, worker_env, write_json_atomic
+from courseark.redaction import redact, redact_data
+
+from . import accounts, events, narrative
+from .subprocess_runner import account_job, iter_lines, parse_record, spawn, stop_process, wait_exit
 
 _lock = threading.RLock()
 _running = {}  # account_id -> {"started_at": float, "process": Popen}
@@ -34,22 +32,21 @@ def syncing_accounts() -> list:
 def shutdown(grace: float = 3.0) -> None:
     """Stop sync subprocesses before the API process exits."""
     with _lock:
-        running = list(_running.items())
+        running = list(_running.values())
+        _running.clear()
     deadline = time.monotonic() + max(0.0, grace)
-    for account_id, reservation in running:
+    for reservation in running:
         process = reservation.get("process")
         if process is not None:
             _stop_process(process, max(0.1, deadline - time.monotonic()))
-        with _lock:
-            if _running.get(account_id) is reservation:
-                _running.pop(account_id, None)
 
 
 def _stop_process(process, grace: float) -> None:
     stop_process(process, grace)
 
 
-def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = False) -> dict:
+def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = False,
+                 *, cancel: threading.Event | None = None) -> dict:
     """
     触发账号同步
 
@@ -60,34 +57,34 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
     if not account:
         raise KeyError("账号不存在")
     with _lock:
+        if cancel is not None and (cancel.is_set() or not account.get("enabled", True)
+                                   or account.get("login_state") != "ok"):
+            return {"started": False, "reason": "启动同步已取消"}
         if is_syncing(account_id):
             return {"started": False, "reason": "该账号正在同步中"}
         reservation = {"started_at": time.time(), "process": None}
         _running[account_id] = reservation
 
-    job = {
-        "account_id": account["id"],
-        "account_label": account.get("label", ""),
-        "username": account["username"],
-        "password": account["password"],
-        "question_bank_path": paths.QUESTION_BANK_FILE,
-        "task_dir": paths.TASK_DIR,
-        "advanced": settings.resolve("advanced", {}),
-    }
     try:
-        job_path = os.path.join(paths.TASK_DIR, f"sync-{account['id']}.json")
-        write_json_atomic(job_path, job)
-
-        process = spawn(
-            os.path.join(paths.ROOT_DIR, "worker", "sync_runner.py"), job_path,
-            worker_env(),
-        )
+        process = spawn("sync", account_job(account))
     except Exception as exc:
         with _lock:
-            _running.pop(account_id, None)
+            if _running.get(account_id) is reservation:
+                _running.pop(account_id, None)
         raise RuntimeError("无法启动课程同步进程，请重试") from exc
     with _lock:
-        reservation["process"] = process
+        cancelled = _running.get(account_id) is not reservation
+        if not cancelled:
+            reservation["process"] = process
+    if cancelled:
+        _stop_process(process, 1.0)
+        wait_exit(process, timeout=1)
+        raise RuntimeError("本机服务正在关闭")
+
+    def publish(event, message, **kwargs):
+        with _lock:
+            if _running.get(account_id) is reservation:
+                _publish(db, hub, account_id, event, message, **kwargs)
 
     def _consume():
         result = None
@@ -103,7 +100,7 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
                     match = re.fullmatch(r"ModuleNotFoundError: No module named '([\w.]{1,100})'", text)
                     if match:
                         missing_module = match.group(1)
-                    _publish(db, hub, account_id, "log", text[:1000], level="info")
+                    publish("log", text[:1000], level="info")
                     continue
                 event = record.get("event", "log")
                 message = record.get("message", "")
@@ -111,14 +108,18 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
                 if not isinstance(payload, dict):
                     continue
                 if event == "sync_result":
+                    # 完整课程清单只用于合并，避免复制到事件表和 SSE。
                     result = payload
-                elif event == "sync_failed":
+                    continue
+                if event not in ("log", "sync_progress", "sync_failed", "login_started",
+                                 "login_succeeded", "courses_loaded", "antispider_required"):
+                    continue
+                if event == "sync_failed":
                     # 由 _finalize 统一记录一次失败，保留 Worker 的诊断信息。
                     failure = message or "课程同步失败"
                     failure_payload = payload
                     continue
-                _publish(db, hub, account_id, event, message,
-                         level=record.get("level", "info"), payload=payload)
+                publish(event, message, level=record.get("level", "info"), payload=payload)
         except Exception:
             failure = "读取课程同步结果失败，请重试"
         finally:
@@ -126,7 +127,9 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
             try:
                 if code and not failure and missing_module:
                     failure = f"课程同步缺少 Python 模块 {missing_module}，请在「设置 → 环境自检」检查运行依赖"
-                _finalize(db, hub, account_id, result, failure, code, failure_payload)
+                with _lock, accounts.current_credentials(account) as current:
+                    if current and _running.get(account_id) is reservation:
+                        _finalize(db, hub, account_id, result, failure, code, failure_payload)
             finally:
                 with _lock:
                     if _running.get(account_id) is reservation:
@@ -142,17 +145,27 @@ def sync_account(db, hub: events.EventHub, account_id: str, blocking: bool = Fal
 def _finalize(db, hub, account_id: str, result, failure, exit_code: int, failure_payload=None):
     if exit_code == 0 and not failure and isinstance(result, dict) and isinstance(result.get("courses"), list):
         courses = result["courses"]
-        db.replace_courses(account_id, courses)
-        accounts.mark_sync(account_id, True)
-        accounts.mark_login(account_id, True, display_name=result.get("display_name", ""))
-        _publish(db, hub, account_id, "sync_completed",
-                 f"课程同步完成，共 {len(courses)} 门课程", level="success",
-                 payload={"courses": len(courses)})
-        return
-    message = failure or f"同步进程异常退出 (exit={exit_code})"
-    accounts.mark_sync(account_id, False, error=message)
-    if failure and "登录" in str(message):
-        accounts.mark_login(account_id, False, error=message)
+        try:
+            db.replace_courses(account_id, courses)
+        except Exception:
+            failure = "课程列表保存失败，已保留上次快照，请检查课程数据和本机存储"
+        else:
+            missing = sum(c.get("progress_available") is False for c in courses)
+            detail = ""
+            if missing:
+                detail = f"{missing} 门课程进度未更新，已有进度已保留"
+                errors = result.get("course_errors") or []
+                if errors and isinstance(errors[0], dict) and errors[0].get("error"):
+                    detail += "。" + redact(errors[0]["error"])[:160]
+            accounts.mark_sync(account_id, True, error=detail, missing=missing,
+                               display_name=result.get("display_name", ""))
+            message = f"已同步 {len(courses)} 门课程" + (f"，{detail}" if detail else "")
+            _publish(db, hub, account_id, "sync_completed", message,
+                     level="warning" if missing else "success",
+                     payload={"courses": len(courses), "progress_missing": missing})
+            return
+    message = redact(failure or f"同步进程异常退出 (exit={exit_code})")
+    accounts.mark_sync(account_id, False, error=message, login_failed=message.startswith("登录失败"))
     _publish(db, hub, account_id, "sync_failed", message, level="error", payload=failure_payload)
 
 
@@ -164,6 +177,8 @@ def _publish(db, hub: events.EventHub, account_id: str, event: str, message: str
     现在写入 task_events 哨兵行（task_id="0"，该表无外键约束），
     拿到真实 id 后再 publish，SSE 据此携带游标、断线可增量续传。
     """
+    message = redact(message)
+    payload = redact_data(payload)
     event_id = db.add_event("0", account_id, event, message, level=level,
                             stage="sync", payload=payload)
     hub.publish(events.make_record(event_id, "0", account_id, event, message,

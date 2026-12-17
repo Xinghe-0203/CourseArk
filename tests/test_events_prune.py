@@ -329,7 +329,7 @@ def test_sse_stream_resume_from_last_event_id(app_client):
 # ---------------- 脱敏（T10.7） ----------------
 
 def test_redact_bare_phone_and_account_id():
-    from app.log_redaction import redact
+    from courseark.redaction import redact
 
     assert redact("正在登录账号 13812345678") == "正在登录账号 [已隐藏]"
     assert redact("账号：2021012345 已提交") == "账号 [已隐藏] 已提交"

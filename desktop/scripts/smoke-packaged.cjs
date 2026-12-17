@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { version } = require("../package.json");
+const { verifyBundle } = require("./verify-resources.cjs");
 
 function terminateTree(pid) {
   try {
@@ -21,18 +22,21 @@ async function runSmoke(executable, cwd, tempRoot, label) {
   // single-instance lock of an already running CourseArk (installed or portable).
   const electronDataDir = path.join(tempRoot, `${label}-electron-data`);
   const output = [];
+  const env = { ...process.env, AUTOCXWEBUI_DISABLE_AUTO_SYNC: "1" };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.AUTOCXWEBUI_SOURCE_CLI_DIR;
   let child;
   try {
     child = spawn(executable, [`--user-data-dir=${electronDataDir}`], {
       cwd,
       env: {
-        ...process.env,
+        ...env,
         AUTOCXWEBUI_ELECTRON_SMOKE: "1",
         AUTOCXWEBUI_ELECTRON_SMOKE_READY_FILE: readyFile,
         AUTOCXWEBUI_DATA_DIR: dataDir,
       },
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: false,
+      windowsHide: true,
     });
     for (const stream of [child.stdout, child.stderr]) {
       if (stream) stream.on("data", (chunk) => output.push(chunk.toString("utf8")));
@@ -67,10 +71,11 @@ async function main() {
     throw new Error("Packaged Electron smoke test is supported on Windows only.");
   }
   const desktopRoot = path.resolve(__dirname, "..");
-  const appOut = path.join(desktopRoot, "dist", "win-unpacked");
+  const output = process.argv[2] ? path.resolve(process.argv[2]) : path.join(desktopRoot, "dist");
+  const appOut = path.join(output, "win-unpacked");
   const executable = path.join(appOut, "CourseArk.exe");
-  const installer = path.join(desktopRoot, "dist", `CourseArk-${version}-Setup.exe`);
-  const portable = path.join(desktopRoot, "dist", `CourseArk-${version}-Portable.exe`);
+  const installer = path.join(output, `CourseArk-${version}-Setup.exe`);
+  const portable = path.join(output, `CourseArk-${version}-Portable.exe`);
   const resources = path.join(appOut, "resources");
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "autocx-electron-smoke-"));
 
@@ -80,10 +85,18 @@ async function main() {
     assert.equal(fs.existsSync(portable), true, "portable Electron executable is missing");
     assert.equal(fs.existsSync(path.join(resources, "python", "python.exe")), true);
     assert.equal(fs.existsSync(path.join(resources, "LICENSE")), true);
-    assert.equal(fs.existsSync(path.join(resources, "app-runtime", "app", "paths.py")), true);
+    console.log("Verified package contents:", verifyBundle(resources));
+    for (const name of [
+      "app/paths.py", "worker/__main__.py", "worker/queries.py", "worker/runner.py",
+      "courseark/context.py", "courseark/runtime.py", "courseark/platform/http.py",
+      "courseark/resources/font_map_table.json", "courseark/resources/font_ref_cx.bin",
+      "courseark/resources/OCS-MIT-LICENSE.txt", "courseark/resources/SourceHanSans-OFL-LICENSE.txt",
+    ]) {
+      assert.ok(fs.existsSync(path.join(resources, "app-runtime", name)), "Missing " + name);
+    }
     assert.equal(fs.existsSync(path.join(resources, "app-runtime", "webui_static", "vue", "index.html")), true);
-    assert.equal(fs.existsSync(path.join(resources, "app-runtime", "cli_copy", "config.yml")), false);
-    assert.equal(fs.existsSync(path.join(resources, "app-runtime", "cli_copy", ".pytest_cache")), false);
+    assert.equal(fs.existsSync(path.join(resources, "app-runtime", "courseark", "config.yml")), false);
+    assert.equal(fs.existsSync(path.join(resources, "app-runtime", "courseark", ".pytest_cache")), false);
     assert.equal(fs.existsSync(path.join(resources, "app-runtime", "data", "accounts.json")), false);
     assert.equal(fs.existsSync(path.join(resources, "app-runtime", "data", "webui.db")), false);
     assert.match(
@@ -109,12 +122,13 @@ async function main() {
       }
     };
     scan(path.join(resources, "app-runtime"));
+    scan(path.join(resources, "python"));
     assert.equal(
       strayCache.length,
       0,
       `打包应用运行后在安装目录留下了字节码缓存: ${strayCache.slice(0, 3).join(", ")}`,
     );
-    console.log("Unpacked and portable Electron apps loaded Vue and stopped their Python backends.");
+    console.log("Unpacked and portable apps loaded Vue, tested mini window IPC and isolated cookies, then stopped.");
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

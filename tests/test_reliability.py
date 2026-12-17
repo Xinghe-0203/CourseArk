@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -86,6 +87,7 @@ def test_sse_invalid_cursor_is_rejected(app_client, header):
 
 class SessionProcess:
     def __init__(self, output, code=0):
+        self.stdin = io.BytesIO()
         self.stdout = io.BytesIO(output)
         self.code = code
 
@@ -106,7 +108,7 @@ def test_session_requires_valid_success_result(sandbox, monkeypatch, output, cod
     from app import accounts, session_service
     account = accounts.create_account('13800003344', 'test-password')
     process = SessionProcess(output, code)
-    monkeypatch.setattr(session_service.subprocess, 'Popen', lambda *a, **kw: process)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: process)
     service = session_service.SessionService()
     service.fetch(account['id'], blocking=True)
     assert service.last_result(account['id'])['ok'] is False
@@ -137,7 +139,7 @@ def test_browser_launch_failure_returns_error(sandbox, monkeypatch):
 
 def test_llm_auth_failure_is_not_repeated(sandbox, monkeypatch):
     import requests
-    from utils import llm_client
+    from courseark.answers import llm_client
     calls = []
     response = requests.Response()
     response.status_code = 401
@@ -352,7 +354,7 @@ def test_sync_reserves_account_before_spawning(sandbox, monkeypatch):
         if len(spawned) == 1:
             nested.append(sync_service.sync_account(db, hub, account['id'], blocking=True))
         return SessionProcess(b'{"event":"sync_result","payload":{"courses":[]}}\n')
-    monkeypatch.setattr(sync_service.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(subprocess, 'Popen', spawn)
     try:
         sync_service.sync_account(db, hub, account['id'], blocking=True)
         assert len(spawned) == 1
@@ -390,3 +392,24 @@ def test_ai_auth_failure_is_not_labeled_platform_block(code):
     item = describe('log', f'LLM HTTP {code}: AI 接口认证失败', level='error')
     assert 'AI' in item['title'] and '认证' in item['title']
     assert '反爬' not in item['title']
+
+
+def test_stream_first_page_is_bounded_and_header_wins(app_client):
+    from app import main
+
+    ids = [main.db.add_event("t", "a", "log", str(i)) for i in range(8)]
+
+    async def read(header=None, shutting_down=False):
+        async def disconnected():
+            return True
+        server = SimpleNamespace(should_exit=shutting_down)
+        request = SimpleNamespace(headers={"last-event-id": str(header)} if header else {},
+                                  app=SimpleNamespace(state=SimpleNamespace(uvicorn_server=server)),
+                                  is_disconnected=disconnected)
+        response = await stream_endpoint()(request, last_event_id=0, tail=3)
+        return [int(chunk.splitlines()[0].split()[1]) async for chunk in response.body_iterator]
+
+    assert asyncio.run(read()) == ids[-3:]
+    assert asyncio.run(read(ids[0])) == ids[1:]
+    assert asyncio.run(read(shutting_down=True)) == []
+    assert main.hub.subscriber_count() == 0

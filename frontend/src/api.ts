@@ -70,7 +70,6 @@ const inflight = new Map<string, Promise<unknown>>();
 export interface RequestOptions {
   /** 毫秒；默认 30 秒（「打开学习通」这类长操作单独放大） */
   timeout?: number;
-  /** 允许并发取消？默认 GET 合并同路径请求 */
 }
 
 export async function request<T>(
@@ -83,13 +82,17 @@ export async function request<T>(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeout ?? 30000);
     try {
+      const form = body instanceof FormData;
       const response = await fetch("/api" + path, {
         method,
         signal: controller.signal,
-        headers: body === undefined ? {} : { "Content-Type": "application/json" },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        headers: body === undefined || form ? {} : { "Content-Type": "application/json" },
+        body: form ? body : body === undefined ? undefined : JSON.stringify(body),
       });
-      const value = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      const value = (await response.json().catch((error) => {
+        if (controller.signal.aborted) throw error;
+        throw new ApiError("本机服务返回的数据格式异常，请刷新后核对结果", { status: response.status });
+      })) as Record<string, unknown>;
       if (!response.ok) {
         const detail = value.detail;
         const message =
@@ -158,9 +161,9 @@ export const api = {
     session: (id: string) => request<{ started: boolean; reason: string }>(`/accounts/${id}/session`, "POST"),
     dropSession: (id: string) => request<{ ok: boolean }>(`/accounts/${id}/session`, "DELETE"),
     sessionCookies: (id: string) =>
-      request<{ items: Record<string, unknown>[] }>(`/accounts/${id}/session/cookies`),
-    saveSessionCookies: (id: string, items: Record<string, unknown>[]) =>
-      request<{ ok: boolean; count: number }>(`/accounts/${id}/session/cookies`, "POST", { items }),
+      request<{ items: Record<string, unknown>[]; revision: string }>(`/accounts/${id}/session/cookies`),
+    saveSessionCookies: (id: string, items: Record<string, unknown>[], revision: string) =>
+      request<{ ok: boolean; count: number; revision: string }>(`/accounts/${id}/session/cookies`, "POST", { items, revision }),
     recover: () => request<AccountsStorage>("/accounts/recover", "POST"),
     openChaoxing: (id: string, url = "") =>
       request<{ opened: boolean; url: string; note: string }>(
@@ -170,9 +173,12 @@ export const api = {
         { timeout: 65000 },
       ),
     courses: (id: string) => request<CoursesResponse>(`/accounts/${id}/courses`),
-    catalog: (id: string, courseId: string, kind: "work" | "exam", refresh = false) =>
+    catalog: (id: string, courseId: string, classId: string, kind: "work" | "exam", refresh = false) =>
       request<CatalogResponse>(
-        `/accounts/${id}/courses/${courseId}/catalog` + query({ kind, refresh: refresh ? "true" : "" }),
+        `/accounts/${id}/courses/${courseId}/catalog` + query({ kind, class_id: classId, refresh: refresh ? "true" : "" }),
+        "GET",
+        undefined,
+        { timeout: 190000 },
       ),
     control: (id: string, operation: "pause" | "resume" | "stop") =>
       request<{ accepted: number; changed: number; total: number }>(
@@ -188,7 +194,7 @@ export const api = {
   tasks: {
     list: (params: TaskQuery = {}) =>
       request<TaskListResponse>("/tasks" + query(params as Record<string, unknown>)),
-    detail: (id: string) => request<Task>(`/tasks/${id}`),
+    detail: (id: string) => request<Task>(`/tasks/${id}?include_exam_link=true`),
     pause: (id: string) => request<Task>(`/tasks/${id}/pause`, "POST"),
     resume: (id: string) => request<Task>(`/tasks/${id}/resume`, "POST"),
     stop: (id: string) => request<Task>(`/tasks/${id}/stop`, "POST"),
@@ -254,27 +260,18 @@ export const api = {
       request<BankSearchResponse>("/question-bank/search" + query(params as Record<string, unknown>)),
     source: () => request<BankSourceInfo>("/question-bank/source"),
     importSource: (body: { overwrite?: boolean; preview_only?: boolean }) =>
-      request<BankPreview | BankImportResult>("/question-bank/import-source", "POST", body),
+      request<BankPreview | BankImportResult>("/question-bank/import-source", "POST", body, { timeout: 120000 }),
     importDbFile: async (files: File[], options: { overwrite?: boolean; preview_only?: boolean } = {}) => {
       const form = new FormData();
       for (const file of files) form.append("file", file, file.name);
       form.append("overwrite", options.overwrite ? "true" : "false");
       form.append("preview_only", options.preview_only ? "true" : "false");
-      const response = await fetch("/api/question-bank/import-db", { method: "POST", body: form });
-      const value = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!response.ok) {
-        throw new ApiError(String(value.detail || "导入失败"), {
-          status: response.status,
-          code: String(value.code || ""),
-          action: String(value.action || ""),
-        });
-      }
-      return value as unknown as BankPreview | BankImportResult;
+      return request<BankPreview | BankImportResult>("/question-bank/import-db", "POST", form, { timeout: 120000 });
     },
     importDbPath: (body: { path: string; overwrite?: boolean; preview_only?: boolean }) =>
-      request<BankPreview | BankImportResult>("/question-bank/import-db", "POST", body),
+      request<BankPreview | BankImportResult>("/question-bank/import-db", "POST", body, { timeout: 120000 }),
     importContent: (body: { content: string; format: "json" | "csv"; overwrite?: boolean; preview_only?: boolean }) =>
-      request<BankPreview | BankImportResult>("/question-bank/import", "POST", body),
+      request<BankPreview | BankImportResult>("/question-bank/import", "POST", body, { timeout: 120000 }),
     exportUrl: (format: "json" | "csv") => `/api/question-bank/export` + query({ format }),
     remove: (hash: string) =>
       request<{ ok: boolean }>(`/question-bank/${encodeURIComponent(hash)}`, "DELETE"),

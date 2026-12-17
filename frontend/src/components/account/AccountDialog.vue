@@ -16,6 +16,8 @@ const form = reactive({
   password: "",
   enabled: props.account?.enabled ?? true,
 });
+const changingIdentity = computed(() => editing.value && form.username.trim() !== props.account?.username);
+const keepPassword = computed(() => editing.value && !changingIdentity.value);
 const saving = ref(false);
 const error = ref("");
 // 按钮不静默禁用：点击时校验并把原因写到字段下方（禁用 + 无说明 = 用户以为「点了没反应」）
@@ -26,7 +28,7 @@ const passwordInput = ref<HTMLInputElement | null>(null);
 function validate(): boolean {
   fieldErrors.username =
     form.username.trim().length >= 5 ? "" : "请填写学习通手机号（至少 5 位）";
-  if (!editing.value && !form.password) {
+  if (!keepPassword.value && !form.password) {
     fieldErrors.password = "请填写学习通登录密码";
   } else if (form.password && /\s/.test(form.password)) {
     fieldErrors.password = "密码里不能包含空格";
@@ -116,10 +118,13 @@ async function submit() {
           @keyup.enter="submit"
         />
         <span v-if="fieldErrors.username" class="error-text">{{ fieldErrors.username }}</span>
+        <span v-else-if="changingIdentity" class="hint">
+          更换账号会清除原会话和课程缓存。历史任务保留在原账号下，请为新账号重新同步课程。
+        </span>
         <span v-else class="hint">登录学习通用的手机号或账号。</span>
       </div>
       <div class="field" :class="{ invalid: fieldErrors.password }">
-        <label for="account-password">{{ editing ? "新密码（留空表示不修改）" : "密码" }}</label>
+        <label for="account-password">{{ keepPassword ? "新密码（留空表示不修改）" : "密码" }}</label>
         <input
           id="account-password"
           ref="passwordInput"
@@ -128,7 +133,7 @@ async function submit() {
           type="password"
           autocomplete="new-password"
           maxlength="128"
-          :placeholder="editing ? '不修改就留空' : '学习通登录密码'"
+          :placeholder="keepPassword ? '不修改就留空' : '学习通登录密码'"
           :aria-invalid="Boolean(fieldErrors.password)"
           @keyup.enter="submit"
         />

@@ -215,6 +215,9 @@ const lastResult = (account: Account): string => {
                   <template v-else-if="account.last_sync_status === 'ok'">
                     已同步 {{ shortStamp(account.last_sync_at) }}
                   </template>
+                  <span v-else-if="account.last_sync_status === 'partial'" class="warning-ink" :title="account.last_sync_error">
+                    部分进度未更新
+                  </span>
                   <template v-else-if="account.last_sync_status === 'failed'">同步失败</template>
                   <template v-else>还没有同步</template>
                 </span>

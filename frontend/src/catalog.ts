@@ -1,4 +1,4 @@
-import type { CatalogItem, SelectionParams } from "./types";
+import type { CatalogItem, Course, CreatePrefill, SelectionParams } from "./types";
 
 export type CatalogKind = "work" | "exam";
 export type StatusTone = "ok" | "warn" | "muted";
@@ -86,4 +86,58 @@ export function selectionError(
   if (selection.mode === "selected" && !selection.ids.length)
     return `请至少选择一项${label}，或切换到「全部待做」`;
   return "";
+}
+
+export function prefilledCourse(courses: Course[], prefill: CreatePrefill) {
+  const matches = courses.filter(
+    (item) =>
+      item.course_id === prefill.courseId &&
+      (prefill.classId === undefined || item.class_id === prefill.classId),
+  );
+  return matches.length === 1 && matches[0].if_open ? matches[0] : undefined;
+}
+
+function parseExamPage(raw: string) {
+  const value = raw.trim();
+  try {
+    const url = new URL(value.startsWith("//") ? "https:" + value : value);
+    if (
+      url.protocol !== "https:" ||
+      !/^(?:[a-z0-9-]+\.)*chaoxing\.com$/i.test(url.hostname) ||
+      url.username || url.password || url.port || /[\s\\]/.test(value) ||
+      !/^\/exam-ans\/exam\/test\/reVersionTestStartNew\/?$/.test(url.pathname) ||
+      ["courseId", "classId", "tId", "id"].some((key) =>
+        url.searchParams.getAll(key).length !== 1 || !url.searchParams.get(key)?.trim()) ||
+      url.searchParams.getAll("enc").length > 1
+    ) return null;
+    return url.searchParams;
+  } catch {
+    return null;
+  }
+}
+
+export function examUrlError(raw: string, course: Pick<Course, "course_id" | "class_id">): string {
+  if (!raw.trim()) return "请粘贴考试答题页地址";
+  const query = parseExamPage(raw);
+  if (!query) return "请粘贴完整的学习通 HTTPS 考试答题页地址";
+  if (query.get("courseId") !== course.course_id || query.get("classId") !== course.class_id)
+    return "答题页与所选课程或班级不一致，请核对后再创建任务";
+  return "";
+}
+
+export function capturedExamPrefill(accountId: string, examUrl: string): CreatePrefill | null {
+  const query = parseExamPage(examUrl);
+  if (!accountId || !query?.get("enc")?.trim()) return null;
+  return {
+    feature: "exam",
+    accountId,
+    courseId: query.get("courseId")!,
+    classId: query.get("classId")!,
+    examUrl,
+  };
+}
+
+export function matchesExamSession(prefill: CreatePrefill, account: { id: string; session?: { revision?: string } }) {
+  return prefill.accountId === account.id && !!prefill.sessionRevision &&
+    prefill.sessionRevision === account.session?.revision;
 }

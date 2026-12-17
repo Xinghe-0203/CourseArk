@@ -11,85 +11,25 @@ WebUI 自己打开连接（WAL + busy_timeout），与 Worker 并发读写互不
 """
 
 import csv
-import hashlib
 import io
 import json
 import os
 import sqlite3
-import sys
 import time
 
+from courseark.answers.schema import connect_cache, make_hash, normalize_options
+from courseark.content.answer_quality import encoding_issues as _encoding_issues
+
 from . import paths
-
-BUSY_TIMEOUT_SECONDS = 30.0
-
-_QUALITY_ISSUES = None
-
-
-def _encoding_issues(text: str, label: str) -> list:
-    """延迟载入 CLI 侧的乱码检测（避免 app 导入期就依赖 cli_copy 的 sys.path）。"""
-    global _QUALITY_ISSUES
-    if _QUALITY_ISSUES is None:
-        cli_dir = getattr(paths, "CLI_COPY_DIR", "")
-        if cli_dir and cli_dir not in sys.path:
-            sys.path.insert(0, cli_dir)
-        from core.answer_quality import encoding_issues
-        _QUALITY_ISSUES = encoding_issues
-    return _QUALITY_ISSUES(text, label=label)
+from .bank_io import parse_import, read_db_records, source_record_count
 
 
 def _cache_issues(question_text: str, answer: str) -> list:
     return _encoding_issues(question_text or "", "题干") + _encoding_issues(answer or "", "答案")
 
-TABLE_SQL = """
-CREATE TABLE IF NOT EXISTS question_cache (
-    hash TEXT PRIMARY KEY,
-    question_text TEXT NOT NULL,
-    question_type TEXT NOT NULL,
-    options TEXT DEFAULT '',
-    answer TEXT NOT NULL,
-    course_id TEXT DEFAULT '',
-    chapter_id TEXT DEFAULT '',
-    created_at REAL NOT NULL,
-    hit_count INTEGER DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS question_stats (
-    key TEXT PRIMARY KEY,
-    value INTEGER NOT NULL DEFAULT 0
-)
-"""
-
 
 def _connect() -> sqlite3.Connection:
-    """
-    打开共享题库连接
-
-    注意顺序：先设置 busy_timeout，再切换 WAL 和建表。
-    busy_timeout 是 busy handler 生效的前提，放在后面会让并发的
-    WAL 切换/建表在锁冲突时直接抛 SQLITE_BUSY。
-    """
-    os.makedirs(os.path.dirname(paths.QUESTION_BANK_FILE) or ".", exist_ok=True)
-    conn = sqlite3.connect(paths.QUESTION_BANK_FILE, timeout=BUSY_TIMEOUT_SECONDS)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=%d" % int(BUSY_TIMEOUT_SECONDS * 1000))
-
-    for attempt in range(5):
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            # executescript 支持多语句（建表 SQL 含两张表）
-            conn.executescript(TABLE_SQL)
-            conn.commit()
-            return conn
-        except sqlite3.OperationalError as exc:
-            message = str(exc).lower()
-            if "locked" not in message and "busy" not in message:
-                conn.close()
-                raise
-            if attempt == 4:
-                conn.close()
-                raise
-            time.sleep(0.3 * (attempt + 1))
-    return conn
+    return connect_cache(paths.QUESTION_BANK_FILE)
 
 
 def _count_rows() -> int:
@@ -99,75 +39,6 @@ def _count_rows() -> int:
         return int(conn.execute("SELECT COUNT(*) FROM question_cache").fetchone()[0] or 0)
     finally:
         conn.close()
-
-
-def read_db_records(db_path: str) -> list:
-    """
-    从任意 CLI 格式的题库文件读取题目
-
-    WAL 处理：源库可能带着未回放的 -wal/-shm，只读模式无法回放，
-    因此先把三个文件复制到临时目录再打开，让 SQLite 正常恢复。
-    源文件本身从不被写入。
-    """
-    import shutil
-    import tempfile
-
-    if not os.path.exists(db_path):
-        raise FileNotFoundError(db_path)
-
-    tmp_dir = tempfile.mkdtemp(prefix="cxbank-")
-    try:
-        target = os.path.join(tmp_dir, "bank.db")
-        shutil.copy2(db_path, target)
-        for suffix in ("-wal", "-shm"):
-            source_extra = db_path + suffix
-            if os.path.exists(source_extra):
-                shutil.copy2(source_extra, target + suffix)
-
-        conn = sqlite3.connect(target)
-        conn.row_factory = sqlite3.Row
-        try:
-            try:
-                tables = {row[0] for row in
-                          conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            except sqlite3.DatabaseError as exc:
-                # 非 SQLite 文件（例如误传了文本或压缩包）
-                raise ValueError(f"文件不是有效的 SQLite 数据库: {exc}")
-            if "question_cache" not in tables:
-                raise ValueError("该数据库不包含 question_cache 表，不是有效的题库文件")
-            try:
-                rows = conn.execute(
-                    """SELECT question_text, question_type, options, answer,
-                              course_id, chapter_id, created_at, hit_count
-                       FROM question_cache"""
-                ).fetchall()
-            except sqlite3.DatabaseError as exc:
-                raise ValueError(f"读取题库表失败（表结构不符）: {exc}")
-        finally:
-            conn.close()
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    records = []
-    for row in rows:
-        question_text = str(row["question_text"] or "").strip()
-        answer = str(row["answer"] or "").strip()
-        if not question_text or not answer:
-            continue
-        # 原样保留 CLI 存储的 options 序列化结果，保证哈希与 CLI 一致、去重可靠
-        options = str(row["options"] or "")
-        records.append({
-            "hash": make_hash(question_text, options),
-            "question_text": question_text,
-            "question_type": str(row["question_type"] or "未知").strip(),
-            "options": options,
-            "answer": answer,
-            "course_id": str(row["course_id"] or ""),
-            "chapter_id": str(row["chapter_id"] or ""),
-            "created_at": float(row["created_at"] or time.time()),
-            "hit_count": int(row["hit_count"] or 1),
-        })
-    return records
 
 
 def source_info() -> dict:
@@ -181,7 +52,7 @@ def source_info() -> dict:
     }
     if exists:
         try:
-            info["source_total"] = len(read_db_records(paths.SOURCE_QUESTION_BANK))
+            info["source_total"] = source_record_count(paths.SOURCE_QUESTION_BANK)
         except (sqlite3.Error, ValueError, OSError) as exc:
             info["error"] = str(exc)
     return info
@@ -198,9 +69,9 @@ def import_from_source(overwrite: bool = False) -> dict:
     return result
 
 
-def import_from_db_file(db_path: str, overwrite: bool = False) -> dict:
+def import_from_db_file(db_path: str, overwrite: bool = False, *, uploaded=False) -> dict:
     """从上传或指定的题库文件合并（先校验格式，再事务写入）"""
-    records = read_db_records(db_path)
+    records = read_db_records(db_path, uploaded=uploaded)
     if not records:
         return {"imported": 0, "updated": 0, "skipped": 0,
                 "errors": ["文件中没有可导入的题目（缺少题干或答案）"], "error_count": 1}
@@ -339,9 +210,6 @@ def search(keyword: str = "", question_type: str = "", limit: int = 50, offset: 
 # 导入导出
 # ============================================================
 
-REQUIRED_FIELDS = ("question_text", "answer")
-
-
 def export_json() -> str:
     conn = _connect()
     try:
@@ -389,95 +257,35 @@ def export_csv() -> str:
     return buffer.getvalue()
 
 
-def normalize_options(options) -> str:
-    if isinstance(options, (list, dict)):
-        return json.dumps(options, ensure_ascii=False, sort_keys=True)
-    return str(options) if options else ""
+def _unique_records(records, overwrite=False):
+    unique = {}
+    for record in records:
+        key = record["hash"]
+        if overwrite or key not in unique:
+            unique[key] = record
+    return unique
 
 
-def make_hash(question_text: str, options: str = "") -> str:
-    return hashlib.md5((question_text + options).encode("utf-8")).hexdigest()
-
-
-def parse_import(content: str, fmt: str = "json") -> tuple:
-    """
-    解析导入内容
-
-    Returns:
-        (records, errors): 可写入记录列表与错误信息列表
-    """
-    records, errors = [], []
-    if fmt == "csv":
-        reader = csv.DictReader(io.StringIO(content))
-        if not reader.fieldnames or "question_text" not in reader.fieldnames:
-            return [], ["CSV 缺少 question_text 列"]
-        rows = list(reader)
-    else:
-        try:
-            data = json.loads(content)
-        except ValueError as exc:
-            return [], [f"JSON 解析失败: {exc}"]
-        if isinstance(data, dict):
-            data = data.get("items") or data.get("questions") or []
-        if not isinstance(data, list):
-            return [], ["JSON 结构应为数组，或包含 items/questions 数组"]
-        rows = data
-
-    for index, raw in enumerate(rows, 1):
-        if not isinstance(raw, dict):
-            errors.append(f"第{index}条不是对象")
-            continue
-        question_text = str(raw.get("question_text") or raw.get("question") or "").strip()
-        answer = str(raw.get("answer") or "").strip()
-        if not question_text:
-            errors.append(f"第{index}条缺少 question_text")
-            continue
-        if not answer:
-            errors.append(f"第{index}条缺少 answer")
-            continue
-        options_raw = raw.get("options")
-        if isinstance(options_raw, str):
-            try:
-                options_raw = json.loads(options_raw)
-            except ValueError:
-                options_raw = options_raw
-        if options_raw is None or options_raw == "":
-            # 与 CLI 保持一致：无选项题目统一序列化为 "[]"，
-            # 否则导入的哈希与 Worker 查询的哈希对不上，去重和命中都会失效
-            options_raw = []
-        options = normalize_options(options_raw)
-        records.append({
-            "hash": make_hash(question_text, options),
-            "question_text": question_text,
-            "question_type": str(raw.get("question_type") or "未知").strip(),
-            "options": options,
-            "answer": answer,
-            "course_id": str(raw.get("course_id") or ""),
-            "chapter_id": str(raw.get("chapter_id") or ""),
-            "created_at": float(raw.get("created_at") or time.time()),
-            "hit_count": int(raw.get("hit_count") or 1),
-        })
-    return records, errors
+def _existing_hashes(conn, keys):
+    existing = set()
+    keys = list(keys)
+    for start in range(0, len(keys), 500):
+        chunk = keys[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        existing.update(row[0] for row in conn.execute(
+            f"SELECT hash FROM question_cache WHERE hash IN ({placeholders})", chunk
+        ))
+    return existing
 
 
 def preview_records(records: list, errors: list = None) -> dict:
-    """按已解析记录预览：总数、新增数量与重复数量"""
+    """同一次导入中的重复题只计一次新增，统计与写入使用相同键。"""
+    unique = _unique_records(records)
     conn = _connect()
     try:
-        existing = set()
-        hashes = list(dict.fromkeys(record["hash"] for record in records if record.get("hash")))
-        # 分块查询：SQLite 单条语句的绑定参数有上限（默认 32766），
-        # 一次导入几万道题时拼成一个超长 IN (...) 会直接报「too many SQL variables」
-        for start in range(0, len(hashes), 500):
-            chunk = hashes[start:start + 500]
-            placeholders = ",".join("?" for _ in chunk)
-            for row in conn.execute(
-                f"SELECT hash FROM question_cache WHERE hash IN ({placeholders})", tuple(chunk)
-            ):
-                existing.add(row["hash"])
+        new_count = len(unique) - len(_existing_hashes(conn, unique))
     finally:
         conn.close()
-    new_count = sum(1 for record in records if record["hash"] not in existing)
     return {
         "parsed": len(records),
         "new": new_count,
@@ -494,92 +302,52 @@ def preview_import(content: str, fmt: str = "json") -> dict:
 
 
 def _immediate_transaction(conn: sqlite3.Connection):
-    """显式 IMMEDIATE 事务：先取得写锁，避免读锁升级导致的立刻 SQLITE_BUSY"""
-    for attempt in range(5):
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            return
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
-                raise
-            time.sleep(0.2 * (attempt + 1))
+    """写前取锁。连接的 busy_timeout 已限制等待时间，避免再叠加多轮重试。"""
     conn.execute("BEGIN IMMEDIATE")
 
 
 def merge_records(records: list, overwrite: bool = False) -> dict:
-    """
-    事务合并题目（JSON/CSV 导入与题库文件导入共用）
-
-    overwrite=True 时覆盖同哈希答案，否则只补新增题目。
-    使用 IMMEDIATE 事务，冲突时回滚重试，不损坏现有题库。
-    """
-    if not records:
-        return {"imported": 0, "updated": 0, "skipped": 0, "errors": [], "error_count": 0}
-
-    conn = _connect()
+    """先对本批次去重，再在同一个写事务中分块比对并批量写入。"""
+    unique = _unique_records(records, overwrite)
     inserted = updated = 0
-    try:
-        for attempt in range(3):
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
-            _immediate_transaction(conn)
-            try:
-                inserted = updated = 0
-                for record in records:
-                    exists = conn.execute(
-                        "SELECT 1 FROM question_cache WHERE hash = ?", (record["hash"],)
-                    ).fetchone()
-                    if exists and not overwrite:
-                        continue
-                    if exists:
-                        conn.execute(
-                            """UPDATE question_cache SET answer = ?, question_type = ?, question_text = ?,
-                               options = ?, course_id = ?, chapter_id = ?
-                               WHERE hash = ?""",
-                            (record["answer"], record["question_type"], record["question_text"],
-                             record["options"], record["course_id"], record["chapter_id"],
-                             record["hash"]),
-                        )
-                        updated += 1
-                    else:
-                        conn.execute(
-                            """INSERT INTO question_cache
-                               (hash, question_text, question_type, options, answer, course_id, chapter_id, created_at, hit_count)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (record["hash"], record["question_text"], record["question_type"],
-                             record["options"], record["answer"], record["course_id"],
-                             record["chapter_id"], record["created_at"], record["hit_count"]),
-                        )
-                        inserted += 1
-                conn.commit()
-                break
-            except sqlite3.Error:
-                try:
-                    conn.rollback()
-                except sqlite3.Error:
-                    pass
-                if attempt == 2:
-                    return {"imported": 0, "updated": 0, "skipped": 0,
-                            "errors": ["题库写入冲突，已回滚，请重试"], "error_count": 1}
-                time.sleep(0.4 * (attempt + 1))
-    finally:
-        conn.close()
+    errors = []
+    if unique:
+        conn = _connect()
+        try:
+            with conn:
+                _immediate_transaction(conn)
+                existing = _existing_hashes(conn, unique)
+                conn.executemany(
+                    """INSERT INTO question_cache
+                       (hash, question_text, question_type, options, answer, course_id, chapter_id, created_at, hit_count)
+                       VALUES (:hash, :question_text, :question_type, :options, :answer, :course_id,
+                               :chapter_id, :created_at, :hit_count)""",
+                    (item for key, item in unique.items() if key not in existing),
+                )
+                if overwrite and existing:
+                    conn.executemany(
+                        """UPDATE question_cache SET answer = :answer, question_type = :question_type,
+                           question_text = :question_text, options = :options, course_id = :course_id,
+                           chapter_id = :chapter_id WHERE hash = :hash""",
+                        (unique[key] for key in existing),
+                    )
+            inserted = len(unique) - len(existing)
+            updated = len(existing) if overwrite else 0
+        except (sqlite3.Error, OverflowError, UnicodeError) as exc:
+            busy = any(word in str(exc).lower() for word in ("busy", "locked"))
+            errors.append("题库正在写入，请稍后重试" if busy else "写入题库失败，已回滚本批次")
+        finally:
+            conn.close()
     return {"imported": inserted, "updated": updated, "skipped": len(records) - inserted - updated,
-            "errors": [], "error_count": 0}
+            "errors": errors, "error_count": len(errors)}
 
 
 def commit_import(content: str, fmt: str = "json", overwrite: bool = False) -> dict:
-    """事务写入 JSON/CSV 导入内容"""
+    """写入合法记录，解析错误和事务失败分别保留。"""
     records, errors = parse_import(content, fmt)
-    if not records:
-        return {"imported": 0, "updated": 0, "skipped": 0,
-                "errors": errors[:50], "error_count": len(errors)}
     result = merge_records(records, overwrite=overwrite)
-    if errors:
-        result["errors"] = errors[:50]
-        result["error_count"] = len(errors)
+    result["errors"] = (result["errors"] + errors)[:50]
+    result["error_count"] += len(errors)
     return result
 
 

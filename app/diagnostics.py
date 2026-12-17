@@ -16,6 +16,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+from courseark.platform.cooldown import STATE_FILE, read_state
+
 from . import __version__, accounts, paths, question_bank_manager, settings
 
 LEVELS = ("ok", "info", "warning", "error")
@@ -29,10 +31,6 @@ REQUIRED_MODULES = {
     "PIL": "Pillow",
     "pyDes": "pyDes",
 }
-
-# 连续反爬达到这个次数后，平台要求的是人工验证（与 cli_copy 的阈值一致，仅用于展示）
-MANUAL_VERIFY_THRESHOLD = 3
-
 
 def _item(key: str, label: str, level: str, message: str, action: str = "") -> dict:
     return {"key": key, "label": label, "level": level, "message": message, "action": action}
@@ -115,9 +113,16 @@ def check_disk() -> dict:
 
 
 def check_worker() -> dict:
-    missing = [name for name in ("runner.py", "sync_runner.py", "session_runner.py",
-                                 "catalog_runner.py", "common.py")
-               if not os.path.exists(os.path.join(paths.ROOT_DIR, "worker", name))]
+    required = (
+        "worker/__main__.py", "worker/runner.py", "worker/login.py", "worker/queries.py",
+        "worker/features.py", "worker/progress.py", "worker/common.py",
+        "courseark/config.py", "courseark/context.py", "courseark/runtime.py", "courseark/protocol.py",
+        "courseark/storage.py", "courseark/platform/http.py", "courseark/platform/cooldown.py",
+        "courseark/platform/responses.py", "courseark/platform/course.py", "courseark/execution/course.py",
+        "courseark/execution/quizzes.py", "courseark/answers/cache.py", "courseark/answers/schema.py",
+        "courseark/execution/work.py", "courseark/execution/video.py", "courseark/answers/llm_client.py",
+    )
+    missing = [name for name in required if not os.path.isfile(os.path.join(paths.ROOT_DIR, name))]
     if missing:
         return _item("worker", "后台执行程序", "error",
                      f"缺少 Worker 文件：{'、'.join(missing)}",
@@ -138,8 +143,9 @@ def check_dependencies() -> dict:
         return _item("dependencies", "运行依赖", "error",
                      f"缺少依赖库：{'、'.join(missing)}",
                      "请在程序目录执行 pip install -r requirements.txt")
-    for relative in ("resource/font_map_table.json", "resource/font_ref_cx.bin"):
-        if not os.path.exists(os.path.join(paths.CLI_COPY_DIR, relative)):
+    from courseark.paths import get_resource_path
+    for relative in ("font_map_table.json", "font_ref_cx.bin"):
+        if not os.path.exists(get_resource_path(relative)):
             return _item("dependencies", "运行依赖", "error",
                          f"缺少字体映射资源：{relative}（题目乱码将无法还原）",
                          "程序文件不完整，请重新下载并解压完整安装包")
@@ -203,28 +209,25 @@ def check_accounts() -> dict:
 
 
 def check_antispider() -> dict:
-    state_path = os.path.join(paths.DATA_DIR, "antispider_state.json")
-    try:
-        import json
-        with open(state_path, "r", encoding="utf-8") as handle:
-            state = json.load(handle)
-    except (OSError, ValueError):
-        state = {}
-    until = float((state or {}).get("until") or 0)
-    streak = int((state or {}).get("streak") or 0)
-    now = time.time()
-    if streak >= MANUAL_VERIFY_THRESHOLD:
+    state = read_state(os.path.join(paths.DATA_DIR, STATE_FILE))
+    if state is None:
+        return _item("antispider", "平台风控", "warning", "本机冷却记录无法读取",
+                     "请检查数据目录权限和文件完整性，必要时先在平台核对账号状态")
+    until, now = state.until, time.time()
+    if state.rate_until > now:
+        return _item("antispider", "平台风控", "warning",
+                     f"HTTP 429，平台限制请求频率，剩余约 {int(state.rate_until - now) + 1} 秒",
+                     "等待平台限流结束后再执行，避免重复操作")
+    if state.needs_verification:
         return _item(
             "antispider", "平台风控", "error",
-            f"学习通已连续 {streak} 次要求人机验证：现在启动的任务会在开头就停下，"
-            "不会继续尝试。",
-            "请先在手机或网页版学习通里手动打开课程并完成验证，验证通过后再重新执行任务。"
-            "本程序不绕过人机验证")
+            f"学习通已连续 {state.streak} 次限制访问，请核对登录状态、课程权限和验证提示。",
+            "请本人在学习通完成验证，待冷却结束后重新检查登录。本程序不绕过人机验证")
     if until > now:
         end = time.strftime("%H:%M:%S", time.localtime(until))
         return _item("antispider", "平台风控", "warning",
-                     f"平台限流冷却中，预计 {end} 解除（期间任务会等待，不会报错）",
-                     "冷却结束后会自动继续；频繁触发时建议调大「请求间隔」或减少同时执行的任务数")
+                     f"平台限流冷却中，本机暂停访问至 {end}",
+                     "频繁触发时请核对平台提示，适当调大请求间隔或减少并发任务")
     return _item("antispider", "平台风控", "ok", "没有进行中的风控冷却或人机验证要求")
 
 
@@ -319,7 +322,7 @@ def check_optional() -> dict:
     else:
         notes.append("未安装 Playwright：不影响任务执行，只有「在学习通中打开」功能不可用")
     if os.path.exists(paths.SOURCE_CONFIG) or os.path.exists(paths.SOURCE_QUESTION_BANK):
-        notes.append("检测到源 CLI 的配置/题库，可在设置里一键导入")
+        notes.append("检测到旧版数据，可在设置或答题缓存中按需导入")
     return _item("optional", "可选项", "info", "；".join(notes))
 
 

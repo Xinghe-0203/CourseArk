@@ -10,6 +10,7 @@ export type AttentionLevel = "error" | "warning" | "info";
 // ------------------------------------------------------------
 
 export interface SessionInfo {
+  revision?: string;
   has_session?: boolean;
   fresh?: boolean;
   cookie_count?: number;
@@ -31,6 +32,7 @@ export interface Account {
   last_login_at?: string | null;
   last_sync_at?: string | null;
   last_sync_status?: string;
+  last_sync_error?: string;
   last_error?: string;
   display_name?: string;
   has_password?: boolean;
@@ -53,6 +55,7 @@ export interface AccountsStorage {
 // ------------------------------------------------------------
 
 export interface Course {
+  progress_stale?: boolean;
   synced_at?: number;
   course_id: string;
   class_id: string;
@@ -73,14 +76,12 @@ export interface CatalogItem {
   start_time?: string;
   end_time?: string;
   limit_time?: number | string;
-  url?: string;
-  relation_id?: string;
-  paper_id?: string;
 }
 
 export interface CatalogResponse {
   account_id: string;
   course_id: string;
+  class_id: string;
   kind: string;
   items: CatalogItem[];
   fetched_at?: number;
@@ -232,6 +233,10 @@ export interface QuizFailure {
 
 export interface Task {
   id: string;
+  exam_page_url?: string;
+  retry_of?: string | null;
+  retry_source_available?: boolean;
+  retry_reused?: boolean;
   run_id?: string | null;
   account_id: string;
   account_label: string;
@@ -293,6 +298,7 @@ export interface TaskQuery {
   until?: number;
   /** 后端参数是整数：1 表示同时返回运行中快照 */
   include_live?: number;
+  actionable?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -328,7 +334,7 @@ export interface ControlResult {
   accepted: number;
   total: number;
   rejected: number;
-  items: { id: string; ok: boolean; status?: string | null; new_task_id?: string | null; reason?: string }[];
+  items: { id: string; ok: boolean; status?: string | null; new_task_id?: string | null; retry_reused?: boolean; reason?: string }[];
 }
 
 export interface CleanupResult {
@@ -443,7 +449,7 @@ export interface AppSettings {
   source_config?: {
     exists: boolean;
     path: string;
-    has_llm_key: boolean;
+    has_llm_key?: boolean;
     llm_model?: string;
     llm_base_url?: string;
   };
@@ -561,12 +567,14 @@ export interface DesktopWindowPreset {
 }
 
 export interface DesktopVerifyPayload {
+  revision: string;
   accountId: string;
   url?: string;
   cookies?: Record<string, unknown>[];
 }
 
 export interface DesktopVerifyCaptured {
+  revision: string;
   accountId: string;
   url: string;
   cookies: Record<string, unknown>[];
@@ -578,7 +586,8 @@ export interface CoursearkDesktop {
   openWindow: (route: string, preset?: DesktopWindowPreset) => Promise<boolean>;
   closeWindow: (route: string) => Promise<boolean>;
   openVerify: (payload: DesktopVerifyPayload) => Promise<boolean>;
-  onVerifyCaptured: (handler: (data: DesktopVerifyCaptured) => void) => void;
+  retainVerify: (accountIds: string[]) => Promise<boolean>;
+  onVerifyCaptured: (handler: (data: DesktopVerifyCaptured) => void) => () => void;
 }
 
 declare global {
@@ -594,8 +603,10 @@ declare global {
 export interface CreatePrefill {
   accountId?: string;
   courseId?: string;
+  classId?: string;
   feature?: string;
   examUrl?: string;
+  sessionRevision?: string;
 }
 
 /** SSE 推送的事件记录（/api/events/stream）。 */

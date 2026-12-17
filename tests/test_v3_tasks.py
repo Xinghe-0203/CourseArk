@@ -52,9 +52,9 @@ def _mark(client, task_id, status, finished=False):
 # ============================================================
 
 def test_work_result_always_carries_a_detail(monkeypatch):
-    from core import runtime
+    from courseark import runtime
     stream = io.StringIO()
-    monkeypatch.setattr(runtime, "_sink", runtime.EventSink(task_id="t", stream=stream))
+    monkeypatch.setattr(runtime.current(), "sink", runtime.EventSink(task_id="t", stream=stream))
 
     runtime.emit("work_result", "播放超时", stage="video",
                  payload={"id": "v1", "status": "failed"})
@@ -78,8 +78,8 @@ def test_work_result_always_carries_a_detail(monkeypatch):
 
 
 def test_course_execution_result_puts_reason_in_payload(monkeypatch):
-    from core import runtime
-    from functions.course_execution import CourseExecution
+    from courseark import runtime
+    from courseark.execution.course import CourseExecution
     captured = []
     monkeypatch.setattr(runtime, "emit",
                         lambda event, message="", **kwargs: captured.append((event, message, kwargs)))
@@ -173,7 +173,7 @@ def test_specific_failure_only_replaces_the_generic_text():
 
 
 def test_quiz_retry_is_visible_and_failure_keeps_progress(app_client):
-    from core.exceptions import QuizStopped
+    from courseark.errors import QuizStopped
 
     _, created = _run(app_client)
     task_id = created["task_ids"][0]
@@ -639,3 +639,94 @@ def test_find_active_duplicate_ignores_stopping_tasks(manager):
     _queue_task(db, "paused-one", "acc", status="paused")
     assert [row["id"] for row in db.find_active_duplicate("acc", "paused-one", "k", "course_all")] == \
         ["paused-one"]
+
+
+def test_retry_log_link_tracks_source_cleanup(app_client):
+    _, run = _run(app_client)
+    source = run["task_ids"][0]
+    _mark(app_client, source, "failed", finished=True)
+    result = app_client.post(f"/api/tasks/{source}/retry")
+    assert result.status_code == 201
+    retry = result.json()["id"]
+    detail = app_client.get(f"/api/tasks/{retry}").json()
+    assert detail["retry_of"] == source and detail["retry_source_available"] is True
+    assert app_client.delete(f"/api/tasks/{source}").is_success
+    detail = app_client.get(f"/api/tasks/{retry}").json()
+    assert detail["retry_of"] == source and detail["retry_source_available"] is False
+
+
+def test_retry_log_link_rejects_different_target(app_client):
+    _, run = _run(app_client, count=2)
+    first, second = run["task_ids"]
+    main_module.db._execute("UPDATE tasks SET retry_of = ? WHERE id = ?", (first, second))
+    detail = app_client.get(f"/api/tasks/{second}").json()
+    assert detail["retry_source_available"] is False
+
+
+def test_retry_only_reuses_matching_effective_params(app_client):
+    params = {"selection": {"mode": "selected", "ids": ["first"]}, "answer": {"auto_submit": False}}
+    account, run = _run(app_client, feature="independent_homework", params=params)
+    original = run["task_ids"][0]
+    _mark(app_client, original, "failed", finished=True)
+    target = {"account_id": account["id"], "course_id": "c0", "class_id": "k0"}
+    for other in ("second", "third", "fourth", "fifth", "sixth", "seventh"):
+        existing = app_client.post("/api/runs", json={
+            "feature": "independent_homework", "targets": [target],
+            "params": {**params, "selection": {"mode": "selected", "ids": [other]}},
+        })
+        assert existing.status_code == 201
+    for operation in ("retry", "resume"):
+        conflict = app_client.post(f"/api/tasks/{original}/{operation}")
+        assert conflict.status_code == 409
+        assert "范围不同" in conflict.json()["detail"]
+    assert main_module.db.count_tasks({"status": "pending"}) == 6
+    # 第六条之后的相同范围也必须识别出来，不能复用第一条不同范围的任务。
+    same = app_client.post("/api/runs", json={
+        "feature": "independent_homework", "targets": [target], "params": params,
+    }).json()["task_ids"][0]
+    reused = app_client.post(f"/api/tasks/{original}/retry").json()
+    assert reused["id"] == same and reused["retry_reused"] is True
+    assert main_module.db.count_tasks({"status": "pending"}) == 7
+    bulk = app_client.post("/api/tasks/control", json={"task_ids": [original], "operation": "resume"}).json()
+    assert bulk["items"][0]["new_task_id"] == same and bulk["items"][0]["retry_reused"] is True
+
+
+def test_selected_entries_cannot_be_applied_to_multiple_classes(app_client):
+    account = _account(app_client)
+    response = app_client.post("/api/runs", json={
+        "feature": "independent_homework",
+        "targets": [{"account_id": account["id"], "course_id": "c", "class_id": group}
+                    for group in ("one", "two")],
+        "params": {"selection": {"mode": "selected", "ids": ["a"]}},
+    })
+    assert response.status_code == 400
+    assert main_module.db.count_tasks({}) == 0
+
+
+def test_conflicting_exam_target_cannot_be_replayed(manager):
+    account = accounts.create_account("13800004640", "pw")
+    url = ("https://mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew?"
+           "courseId=1&classId=2&tId=3&id=4&enc=sample")
+    row = manager.db.create_task({
+        "id": "mismatch", "account_id": account["id"], "course_id": "1", "class_id": "3",
+        "feature": "exam", "status": "failed", "params": {"exam": {"url": url}},
+    })
+    with pytest.raises(ValueError, match="任务参数"):
+        manager.retry_task("mismatch")
+    with pytest.raises(ValueError, match="任务参数"):
+        manager._build_task_payload(row, account)
+    assert manager.db.count_tasks({"status": "pending"}) == 0
+
+
+def test_worker_receives_normalized_snapshot_and_retry_keeps_original(manager):
+    account = accounts.create_account("13800004641", "pw")
+    raw = {"selection": {"mode": "selected", "ids": [" a ", "a"]}, "answer": {"auto_submit": "false"}}
+    manager.db.create_task({
+        "id": "legacy", "account_id": account["id"], "course_id": "c", "class_id": "k",
+        "feature": "independent_homework", "status": "failed", "params": raw,
+    })
+    new = manager.retry_task("legacy")
+    assert json.loads(new["params_json"]) == raw
+    payload = manager._build_task_payload(new, {**account, "password": "pw"})
+    assert payload["params"]["selection"]["ids"] == ["a"]
+    assert payload["params"]["answer"]["auto_submit"] is False

@@ -6,19 +6,18 @@
 2. 把缓存或新取的 Cookie 注入真实浏览器，打开学习通课程页面，
    实现"一键登录已登录状态的学习通"
 
-Cookie 只保存在本机数据库里，接口只返回数量与时间，不回传 Cookie 内容。
+普通状态查询只返回数量与时间。桌面端有单独的本地会话导入导出入口。
 """
 
-import json
-import os
-import subprocess
-import sys
 import threading
 import time
+import uuid
 
-from . import accounts, paths, settings
+from . import accounts
+from courseark.redaction import redact
+from courseark.platform.urls import platform_url
 from .store import SettingsStore
-from .subprocess_runner import iter_lines, parse_record, spawn, wait_exit, worker_env, write_json_atomic
+from .subprocess_runner import account_job, iter_lines, parse_record, spawn, wait_exit
 
 SESSION_KEY = "chaoxing_sessions"
 
@@ -40,7 +39,9 @@ class SessionService:
 
     def __init__(self, store=None):
         self._store = store
+        self._owns_store = store is None
         self._last_result = {}
+        self._revisions = {}
         self._browser_states = {}
         self._browser_stop_events = {}
         self._browser_threads = {}
@@ -48,9 +49,10 @@ class SessionService:
 
     @property
     def store(self) -> SettingsStore:
-        if self._store is None:
-            self._store = SettingsStore()
-        return self._store
+        with _lock:
+            if self._store is None:
+                self._store = SettingsStore()
+            return self._store
 
     # --------------------------------------------------------
     # 会话缓存
@@ -61,8 +63,11 @@ class SessionService:
         return data if isinstance(data, dict) else {}
 
     def get(self, account_id: str) -> dict:
-        entry = self._all().get(account_id) or {}
-        return entry
+        entry = self._all().get(account_id)
+        if not isinstance(entry, dict) or not isinstance(entry.get("cookies"), list):
+            return {}
+        cookies = self.normalize_cookies(entry["cookies"])
+        return {**entry, "cookies": cookies, "count": len(cookies)}
 
     def save(self, account_id: str, cookies: list, display_name: str = "", uid: str = ""):
         with _lock:
@@ -75,26 +80,89 @@ class SessionService:
                 "saved_at": time.time(),
             }
             self.store.set(SESSION_KEY, data)
+            self._revisions[account_id] = uuid.uuid4().hex
+            return self._revisions[account_id]
+
+    def _revision(self, account_id):
+        if account_id not in self._revisions:
+            self._revisions[account_id] = uuid.uuid4().hex
+        return self._revisions[account_id]
+
+    def browser_snapshot(self, account_id):
+        with _lock:
+            entry = self.get(account_id)
+            return {"items": entry.get("cookies", []), "revision": self._revision(account_id)}
+
+    def save_browser_cookies(self, account_id, cookies, revision):
+        """验证窗口只允许更新打开时的登录会话，避免清除或换号后旧窗口写回。"""
+        with _lock:
+            entry = self.get(account_id)
+            if revision != self._revision(account_id):
+                raise ValueError("登录会话已变化，请关闭旧验证窗并重新打开")
+            account = accounts.get_account(account_id, public=False)
+            if not account:
+                raise KeyError("账号不存在")
+            if not account.get("enabled", True):
+                raise ValueError("账号已停用，验证结果未保存")
+            previous_uid = str(entry.get("uid") or "")
+            uids = {cookie["value"] for cookie in cookies if cookie["name"] == "_uid"}
+            if not previous_uid or not entry.get("cookies") or not uids:
+                raise ValueError("无法核对验证窗口的登录账号，请先重新验证登录")
+            if uids != {previous_uid}:
+                raise ValueError("验证窗口的登录账号与原账号不一致，请重新登录")
+            name = entry.get("display_name", "")
+            with accounts.current_credentials(account) as current:
+                if not current:
+                    raise ValueError("账号已发生变化，请重新打开验证窗")
+                current_revision = self.save(account_id, cookies, name, previous_uid)
+                accounts.mark_login(account_id, True, display_name=name)
+                return current_revision
 
     def drop(self, account_id: str):
         with _lock:
+            reservation = _running.pop(account_id, None)
+            self._revisions.pop(account_id, None)
+            self._last_result.pop(account_id, None)
+            self._browser_states.pop(account_id, None)
+            stop = self._browser_stop_events.pop(account_id, None)
+            if stop:
+                stop.set()
             data = self._all()
             if account_id in data:
                 data.pop(account_id)
                 self.store.set(SESSION_KEY, data)
+        if reservation and reservation.get("process") is not None:
+            self._stop_process(reservation["process"], 0.5)
 
     def status(self, account_id: str) -> dict:
         """对外状态：只暴露是否存在、时间与数量，不泄露 Cookie 内容"""
-        entry = self.get(account_id)
-        if not entry:
-            return {"has_session": False, "browser": self._browser_states.get(account_id, {})}
+        with _lock:
+            return self._public_state(account_id, self.get(account_id))
+
+    def statuses(self, account_ids) -> dict:
+        """一次读取全部会话。查询账号列表时避免逐个解码整份 Cookie 缓存。"""
+        with _lock:
+            data = self._all()
+            return {key: self._public_state(key, data.get(key)) for key in account_ids}
+
+    def _public_state(self, account_id, entry):
+        common = {"revision": self._revision(account_id), "browser": self._browser_states.get(account_id, {})}
+        if not isinstance(entry, dict) or not isinstance(entry.get("cookies"), list):
+            return {**common, "has_session": False}
+        cookies = self.normalize_cookies(entry["cookies"])
+        try:
+            saved_at = float(entry.get("saved_at") or 0)
+            if not 0 < saved_at <= time.time() + 60:
+                saved_at = 0
+        except (ValueError, TypeError, OverflowError):
+            saved_at = 0
         return {
-            "has_session": bool(entry.get("cookies")),
-            "cookie_count": entry.get("count", 0),
-            "saved_at": entry.get("saved_at"),
+            **common,
+            "has_session": bool(cookies),
+            "cookie_count": len(cookies),
+            "saved_at": saved_at,
             "display_name": entry.get("display_name", ""),
-            "fresh": (time.time() - float(entry.get("saved_at") or 0)) < 6 * 3600,
-            "browser": self._browser_states.get(account_id, {}),
+            "fresh": bool(cookies) and time.time() - saved_at < 6 * 3600,
         }
 
     def is_fetching(self, account_id: str) -> bool:
@@ -124,6 +192,14 @@ class SessionService:
                 if _running.get(account_id) is reservation:
                     _running.pop(account_id, None)
 
+        self.close()
+
+    def close(self):
+        with _lock:
+            if self._owns_store and self._store is not None:
+                self._store.close()
+                self._store = None
+
     @staticmethod
     def _stop_process(process, grace: float) -> None:
         from .subprocess_runner import stop_process
@@ -143,40 +219,26 @@ class SessionService:
                 raise RuntimeError("本机服务正在关闭")
             if self.is_fetching(account_id):
                 return {"started": False, "reason": "该账号正在获取会话"}
-            # 先预留账号，包含创建进程和读取结果期间，避免重复请求覆盖任务文件。
-            _running[account_id] = {"process": None, "started_at": time.time()}
+            # 预留覆盖整个创建和消费过程，撤销后的旧作业不能覆盖新登录态。
+            reservation = {"process": None, "started_at": time.time()}
+            _running[account_id] = reservation
             self._last_result.pop(account_id, None)
 
-        job = {
-            "account_id": account["id"],
-            "account_label": account.get("label", ""),
-            "username": account["username"],
-            "password": account["password"],
-            "question_bank_path": paths.QUESTION_BANK_FILE,
-            "task_dir": paths.TASK_DIR,
-            "advanced": settings.resolve("advanced", {}),
-        }
         try:
-            job_path = os.path.join(paths.TASK_DIR, f"session-{account['id']}.json")
-            write_json_atomic(job_path, job)
-
-            process = spawn(
-                os.path.join(paths.ROOT_DIR, "worker", "session_runner.py"), job_path,
-                worker_env(),
-            )
+            process = spawn("session", account_job(account))
         except Exception as exc:
             with _lock:
-                _running.pop(account_id, None)
+                if _running.get(account_id) is reservation:
+                    _running.pop(account_id, None)
             raise RuntimeError("无法启动会话获取进程") from exc
         with _lock:
-            shutting_down = self._shutting_down
-            if shutting_down:
-                _running.pop(account_id, None)
-            else:
-                _running[account_id] = {"process": process, "started_at": time.time()}
-        if shutting_down:
+            cancelled = self._shutting_down or _running.get(account_id) is not reservation
+            if not cancelled:
+                reservation["process"] = process
+        if cancelled:
             self._stop_process(process, 1.0)
-            raise RuntimeError("本机服务正在关闭")
+            wait_exit(process, timeout=1)
+            raise RuntimeError("会话获取已取消")
 
         def _consume():
             failure = None
@@ -196,28 +258,19 @@ class SessionService:
                     if event == "session_result":
                         result = payload
                     elif event == "session_failed":
-                        failure = record.get("message", "会话获取失败")
+                        failure = redact(record.get("message", "会话获取失败"))
             except Exception:
                 failure = "读取会话结果失败，请重试"
             finally:
                 code = wait_exit(process, kill_on_timeout=True)
-                try:
-                    cookies = self._browser_cookies((result or {}).get("cookies") or [])
-                    if not failure and (code != 0 or not cookies):
-                        failure = "会话获取未返回有效登录信息，请检查账号密码后重试"
-                    if failure:
-                        accounts.mark_login(account_id, False, error=failure)
-                    else:
-                        self.save(account_id, cookies, result.get("display_name", ""), result.get("uid", ""))
-                        accounts.mark_login(account_id, True, display_name=result.get("display_name", ""))
-                except Exception:
-                    failure = "保存登录会话失败，请重试"
-                finally:
-                    with _lock:
-                        self._last_result[account_id] = {
-                            "ok": not bool(failure), "message": failure or "会话已保存", "at": time.time(),
-                        }
-                        _running.pop(account_id, None)
+                with _lock:
+                    if _running.get(account_id) is reservation:
+                        try:
+                            with accounts.current_credentials(account) as current:
+                                if current and not self._shutting_down:
+                                    self._finish_login(account_id, result, failure, code)
+                        finally:
+                            _running.pop(account_id, None)
 
         if blocking:
             _consume()
@@ -225,8 +278,26 @@ class SessionService:
             threading.Thread(target=_consume, name=f"session-{account_id[:8]}", daemon=True).start()
         return {"started": True, "reason": ""}
 
+    def _finish_login(self, account_id, result, failure, code):
+        try:
+            cookies = self.normalize_cookies((result or {}).get("cookies") or [])
+            if not failure and (code != 0 or not cookies):
+                failure = "会话获取未返回有效登录信息，请检查账号密码后重试"
+            if failure:
+                accounts.mark_login(account_id, False, error=failure)
+            else:
+                name = result.get("display_name", "")
+                self.save(account_id, cookies, name, result.get("uid", ""))
+                accounts.mark_login(account_id, True, display_name=name)
+        except Exception:
+            failure = "保存登录会话失败，请重试"
+        self._last_result[account_id] = {
+            "ok": not bool(failure), "message": failure or "会话已保存", "at": time.time(),
+        }
+
     def last_result(self, account_id: str) -> dict:
-        return getattr(self, "_last_result", {}).get(account_id, {})
+        with _lock:
+            return self._last_result.get(account_id, {})
 
     # --------------------------------------------------------
     # 用会话打开浏览器
@@ -239,24 +310,19 @@ class SessionService:
         使用 Playwright 启动独立浏览器上下文，把 Cookie 注入后再跳转，
         因此打开时就已经是登录状态，不需要再次输入账号密码。
         """
-        entry = self.get(account_id)
-        if not entry or not entry.get("cookies"):
+        snapshot = self.browser_snapshot(account_id)
+        cookies = snapshot["items"]
+        if not cookies:
             raise ValueError("该账号还没有可用会话，请先获取会话")
-        with _lock:
-            if self._shutting_down:
-                raise RuntimeError("本机服务正在关闭")
-
         try:
             from playwright.sync_api import Error, sync_playwright
         except ImportError:
             raise RuntimeError("未安装 Playwright，无法打开浏览器。请执行 pip install playwright")
 
-        target = url or CHAOXING_HOME
-        cookies = self._browser_cookies(entry["cookies"])
+        target = platform_url(url or CHAOXING_HOME)
         ready = threading.Event()
         stop_event = threading.Event()
         outcome = {}
-        self._browser_states[account_id] = {"state": "starting", "message": "正在打开浏览器"}
 
         def _launch():
             browser = None
@@ -264,23 +330,32 @@ class SessionService:
                 with sync_playwright() as playwright:
                     try:
                         browser = self._launch_browser(playwright)
+                        if stop_event.is_set():
+                            return
                         context = browser.new_context(locale="zh-CN")
                         try:
                             context.add_cookies(cookies)
                         except Error:
+                            accepted = 0
                             for cookie in cookies:
                                 try:
                                     context.add_cookies([cookie])
+                                    accepted += 1
                                 except Error:
                                     continue
+                            if not accepted:
+                                raise ValueError("浏览器未接受登录会话，请先重新验证登录") from None
+                        if stop_event.is_set():
+                            return
                         page = context.new_page()
                         page.goto(target, wait_until="domcontentloaded", timeout=30000)
-                        outcome["opened"] = True
                         with _lock:
-                            if self._browser_stop_events.get(account_id) is stop_event:
-                                self._browser_states[account_id] = {
-                                    "state": "opened", "message": "学习通已打开",
-                                }
+                            if stop_event.is_set() or self._browser_stop_events.get(account_id) is not stop_event:
+                                return
+                            outcome["opened"] = True
+                            self._browser_states[account_id] = {
+                                "state": "opened", "message": "学习通已打开",
+                            }
                         ready.set()
                         # 轮询只发生在创建 Playwright 的同一线程；退出时关闭 browser 以结束其 Node/Chromium 子进程。
                         while not stop_event.wait(0.25):
@@ -296,7 +371,7 @@ class SessionService:
                             except Error:
                                 pass
             except Exception as exc:
-                outcome["error"] = str(exc)
+                outcome["error"] = redact(str(exc))
                 with _lock:
                     if self._browser_stop_events.get(account_id) is stop_event:
                         self._browser_states[account_id] = {
@@ -319,10 +394,13 @@ class SessionService:
         with _lock:
             if self._shutting_down:
                 raise RuntimeError("本机服务正在关闭")
+            if snapshot["revision"] != self._revision(account_id):
+                raise ValueError("登录会话已变化，请重新打开浏览器")
             previous_event = self._browser_stop_events.get(account_id)
             previous_thread = self._browser_threads.get(account_id)
             if previous_event is not None:
                 previous_event.set()
+            self._browser_states[account_id] = {"state": "starting", "message": "正在打开浏览器"}
             self._browser_stop_events[account_id] = stop_event
             self._browser_threads[account_id] = thread
             thread.start()
@@ -342,7 +420,7 @@ class SessionService:
         }
 
     @staticmethod
-    def _browser_cookies(raw_cookies: list) -> list:
+    def normalize_cookies(raw_cookies: list) -> list:
         """把保存的 Cookie 转成 Playwright 需要的格式"""
         cookies = []
         for item in raw_cookies or []:
@@ -350,18 +428,35 @@ class SessionService:
                 continue
             name = item.get("name")
             value = item.get("value")
-            if not name or value is None:
+            if (not isinstance(name, str) or not name.strip() or not isinstance(value, str)
+                    or any(ord(char) < 32 or ord(char) == 127 for char in name + value)):
                 continue
-            domain = item.get("domain") or ".chaoxing.com"
+            domain = str(item.get("domain") or ".chaoxing.com").lower()
+            host = domain.removeprefix(".")
+            path = item.get("path") or "/"
+            if not isinstance(path, str) or not path.startswith("/") or not all(
+                part and part.isascii() and part.replace("-", "").isalnum() for part in host.split(".")
+            ) or not (host == "chaoxing.com" or host.endswith(".chaoxing.com")):
+                continue
             cookie = {
                 "name": name,
-                "value": str(value),
+                "value": value,
                 "domain": domain,
-                "path": item.get("path") or "/",
+                "path": path,
             }
-            expires = item.get("expires")
-            if expires:
-                cookie["expires"] = int(expires)
+            try:
+                expires = int(item.get("expires") or 0)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if expires > 0:
+                if expires < time.time():
+                    continue
+                cookie["expires"] = expires
+            for flag in ("secure", "httpOnly"):
+                if isinstance(item.get(flag), bool):
+                    cookie[flag] = item[flag]
+            if item.get("sameSite") in ("Strict", "Lax", "None"):
+                cookie["sameSite"] = item["sameSite"]
             cookies.append(cookie)
         return cookies
 

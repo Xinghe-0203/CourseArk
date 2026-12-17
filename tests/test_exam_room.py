@@ -1,11 +1,11 @@
-"""DealExamRoom 平台安全验证（examcheck）处理的单元测试。
+"""ExamTasks 平台安全验证（examcheck）处理的单元测试。
 
 只校验「验证通过后如何补齐入口地址」与「未通过时保持中止」，不发真实请求。
 """
 
 import json
 
-from functions import deal_exam_room as room_module
+from courseark.execution import exams as room_module
 
 
 class FakeLog:
@@ -25,7 +25,7 @@ class FakeLog:
 
 
 def _room():
-    room = object.__new__(room_module.DealExamRoom)
+    room = object.__new__(room_module.ExamTasks)
     room.log = FakeLog()
     room.course_id = "244694077"
     room.class_id = "151670988"

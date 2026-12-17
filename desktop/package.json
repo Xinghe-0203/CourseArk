@@ -1,6 +1,6 @@
 {
   "name": "courseark-desktop",
-  "version": "3.0.1",
+  "version": "3.1.0",
   "private": true,
   "description": "CourseArk desktop application",
   "author": "CourseArk contributors",
@@ -14,6 +14,7 @@
     "smoke:packaged": "node scripts/smoke-packaged.cjs"
   },
   "devDependencies": {
+    "@electron/asar": "3.4.1",
     "electron": "44.7.0",
     "electron-builder": "26.15.3"
   },
@@ -27,6 +28,7 @@
     },
     "files": [
       "src/**/*.cjs",
+      "assets/icon.ico",
       "package.json"
     ],
     "extraResources": [
@@ -38,47 +40,38 @@
         "from": "../app",
         "to": "app-runtime/app",
         "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/*.pyc"
+          "**/*.py",
+          "!**/__pycache__/**"
         ]
       },
       {
         "from": "../worker",
         "to": "app-runtime/worker",
         "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/*.pyc"
+          "**/*.py",
+          "!**/__pycache__/**"
         ]
       },
       {
-        "from": "../cli_copy",
-        "to": "app-runtime/cli_copy",
+        "from": "../courseark",
+        "to": "app-runtime/courseark",
         "filter": [
-          "**/*",
-          "!config.yml",
-          "!tests/**",
-          "!**/tests/**",
-          "!.pytest_cache/**",
-          "!**/.pytest_cache/**",
+          "**/*.py",
+          "resources/font_map_table.json",
+          "resources/font_ref_cx.bin",
+          "resources/font-reference-NOTICE.md",
+          "resources/OCS-MIT-LICENSE.txt",
+          "resources/SourceHanSans-OFL-LICENSE.txt",
           "!**/__pycache__/**",
-          "!**/*.pyc",
-          "!logs/**",
-          "!**/logs/**",
-          "!data/**",
-          "!**/data/**",
-          "!download/**",
-          "!**/download/**"
+          "!**/*.pyc"
         ]
       },
       {
         "from": "../webui_static",
         "to": "app-runtime/webui_static",
         "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/*.pyc"
+          "vue/index.html",
+          "vue/assets/**/*"
         ]
       },
       {
@@ -89,7 +82,10 @@
         "from": "build/python",
         "to": "python",
         "filter": [
-          "**/*"
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
         ]
       }
     ],

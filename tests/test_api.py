@@ -472,7 +472,7 @@ def test_missing_vue_build_reports_how_to_rebuild(app_client, monkeypatch, tmp_p
     from fastapi.testclient import TestClient
     monkeypatch.setattr(paths, 'STATIC_DIR', str(tmp_path))
     (tmp_path / 'index.html').write_text('retired frontend', encoding='utf-8')
-    response = TestClient(create_app()).get('/')
+    response = TestClient(create_app(), base_url="http://127.0.0.1:8848").get('/')
     assert response.status_code == 503
     assert 'npm run build' in response.json()['detail']
 

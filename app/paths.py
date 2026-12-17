@@ -7,18 +7,18 @@ AutoChaoxingCLI 源目录只读，不作为运行时可写目录。
 
 import os
 
+from courseark.paths import get_base_dir
+
 # WebUI 根目录（app/ 的上一级）
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 源 CLI 目录（只读，仅用于首次导入题库和配置）
-SOURCE_CLI_DIR = os.path.abspath(os.environ.get(
-    "AUTOCXWEBUI_SOURCE_CLI_DIR",
-    os.path.join(os.path.dirname(ROOT_DIR), "AutoChaoxingCLI"),
-))
+SOURCE_CLI_DIR = os.path.abspath(
+    os.environ.get("AUTOCXWEBUI_SOURCE_CLI_DIR", "").strip()
+    or os.path.join(os.path.dirname(ROOT_DIR), "AutoChaoxingCLI")
+)
 
-DATA_DIR = os.path.abspath(os.environ.get(
-    "AUTOCXWEBUI_DATA_DIR", os.path.join(ROOT_DIR, "data"),
-))
+DATA_DIR = get_base_dir()
 CONTROL_DIR = os.path.join(DATA_DIR, "control")
 TASK_DIR = os.path.join(DATA_DIR, "tasks")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
@@ -33,8 +33,7 @@ SETTINGS_BACKUP_FILE = os.path.join(DATA_DIR, "settings.backup.json")
 DATABASE_FILE = os.path.join(DATA_DIR, "webui.db")
 QUESTION_BANK_FILE = os.path.join(DATA_DIR, "question_bank.db")
 
-CLI_COPY_DIR = os.path.join(ROOT_DIR, "cli_copy")
-WORKER_RUNNER = os.path.join(ROOT_DIR, "worker", "runner.py")
+WORKER_RUNNER = os.path.join(ROOT_DIR, "worker", "__main__.py")
 STATIC_DIR = os.path.join(ROOT_DIR, "webui_static")
 
 SOURCE_QUESTION_BANK = os.path.join(SOURCE_CLI_DIR, "data", "question_bank.db")

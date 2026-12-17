@@ -2,18 +2,20 @@
 事件检索与导出、历史与已完成。"""
 
 import json
+import re
 import time
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import StreamingResponse
 
-from ..errors import ApiError
-from ..log_redaction import redact
+from pydantic import ValidationError
+
+from ..errors import ApiError, validation_detail
+from courseark.redaction import redact, redact_data
 from ..task_manager import STATUS_LABELS, control_refusal
-from ..task_model import RunCreateRequest, build_tasks, is_terminal
+from ..task_model import RunCreateRequest, actionable_filters, build_tasks, is_terminal
 from ..work_progress import unit_items
 from .. import main
-from .. import narrative
 
 router = APIRouter()
 
@@ -22,6 +24,8 @@ router = APIRouter()
 def create_run(payload: RunCreateRequest):
     try:
         run_id, tasks, params = build_tasks(payload)
+    except ValidationError as exc:
+        raise ApiError(400, validation_detail(exc.errors()), code="invalid_request") from None
     except ValueError as exc:
         raise ApiError(400, str(exc), code="invalid_request")
     main.manager.create_run(tasks, run_id, note=payload.note)
@@ -29,7 +33,7 @@ def create_run(payload: RunCreateRequest):
         "run_id": run_id,
         "task_ids": [task["id"] for task in tasks],
         "count": len(tasks),
-        "params": params.snapshot(),
+        "params": redact_data(params.snapshot()),
         # 定时开始时间原样带回，界面据此提示「将于 X 自动开始」
         "not_before": payload.not_before or None,
     }
@@ -40,9 +44,7 @@ def list_runs(limit: int = Query(default=50, ge=1, le=200),
               offset: int = Query(default=0, ge=0)):
     db = main.db
     rows = db.list_runs(limit, offset)
-    for row in rows:
-        row["tasks"] = db.count_tasks({"run_id": row["id"]})
-    return {"items": rows}
+    return {"items": redact_data(rows)}
 
 
 def _resolve_task_ids(payload) -> list:
@@ -69,7 +71,7 @@ def _resolve_task_ids(payload) -> list:
 def list_tasks(status: str = "", account_id: str = "", run_id: str = "",
                feature: str = "", course_id: str = "", q: str = "",
                since: float = 0, until: float = 0,
-               include_live: int = 0,
+               include_live: int = 0, actionable: bool = False,
                limit: int = Query(default=100, ge=1, le=500),
                offset: int = Query(default=0, ge=0)):
     """
@@ -83,6 +85,8 @@ def list_tasks(status: str = "", account_id: str = "", run_id: str = "",
     filters = {"status": status, "account_id": account_id, "run_id": run_id,
                "feature": feature, "course_id": course_id, "q": q,
                "since": since or None, "until": until or None}
+    if actionable:
+        filters.update(actionable_filters())
     rows = db.list_tasks(filters, limit, offset)
     # T5：一次批量预取非 succeeded 任务的未完成单元数，替代逐行 _unfinished_units
     precomputed = main._unfinished_units_batch(rows)
@@ -90,19 +94,40 @@ def list_tasks(status: str = "", account_id: str = "", run_id: str = "",
     batch = main._batch_info(rows)
     items = [main._task_view(row, precomputed, batch) for row in rows]
     if include_live:
-        for row, item in zip(rows, items):
+        live = main._live_views(rows)
+        for item in items:
             if item.get("status") in main.LIVE_STATUSES:
-                item["live"] = main._live_view(row)
+                item["live"] = live.get(item["id"])
     return {"total": db.count_tasks(filters), "items": items}
 
 
 @router.get("/api/tasks/{task_id}")
-def task_detail(task_id: str):
+def task_detail(task_id: str, include_exam_link: bool = False):
     db = main.db
     row = db.get_task(task_id)
     if not row:
         raise HTTPException(status_code=404, detail="任务不存在")
     detail = main._task_view(row)
+    if row.get("retry_of"):
+        # 历史清理保留来源编号。只有同一账号、课程、班级和功能之间才能跳转。
+        source = db.get_task(row["retry_of"])
+        detail["retry_source_available"] = bool(
+            source and source["id"] != task_id
+            and all(source[key] == row[key] for key in ("account_id", "course_id", "class_id", "feature"))
+        )
+    if include_exam_link and row.get("feature") == "exam":
+        # 仅供本机详情页的打开按钮使用。参数显示、复制、历史和日志仍使用脱敏视图。
+        from courseark.content.exam_answer_page import parse_exam_url
+        params = main._json(row.get("params_json"))
+        exam = params.get("exam") if isinstance(params, dict) else None
+        if isinstance(exam, dict) and isinstance(exam.get("url"), str) and exam["url"]:
+            try:
+                parsed = parse_exam_url(exam["url"])
+            except ValueError:
+                pass
+            else:
+                if (parsed["course_id"] == row["course_id"] and parsed["class_id"] == row["class_id"]):
+                    detail["exam_page_url"] = parsed["url"]
     detail["events"] = [main._event_view(item) for item in db.list_events(task_id, limit=50, latest=True)]
     detail["activity_events"] = [main._event_view(item) for item in db.list_events(task_id, limit=50, latest=True, business=True)]
     # 逐题作答明细：老任务没有 answer_result 事件时返回空数组与零值汇总
@@ -149,7 +174,10 @@ def resume_task(task_id: str):
             new_row = main.manager.retry_task(task_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="任务不存在")
+        except ValueError as exc:
+            raise ApiError(409, str(exc), code="invalid_state")
         detail = main._task_view(new_row)
+        detail["retry_reused"] = bool(new_row.get("retry_reused"))
         detail["resumed_from"] = task_id
         detail["new_task_id"] = new_row["id"]
         return detail
@@ -173,9 +201,12 @@ def retry_task(task_id: str):
         raise ApiError(409, f"任务还在进行中（{STATUS_LABELS.get(row['status'], row['status'])}），"
                             "不需要重新执行；想从头再来请先停止它", code="invalid_state")
     try:
-        return main._task_view(main.manager.retry_task(task_id))
+        new_row = main.manager.retry_task(task_id)
+        return {**main._task_view(new_row), "retry_reused": bool(new_row.get("retry_reused"))}
     except KeyError:
         raise HTTPException(status_code=404, detail="任务不存在")
+    except ValueError as exc:
+        raise ApiError(409, str(exc), code="invalid_state")
 
 
 @router.post("/api/tasks/{task_id}/schedule")
@@ -263,81 +294,53 @@ def task_events(task_id: str, after_id: int = 0, limit: int = Query(default=200,
             "next_before_id": items[0]["id"] if has_older else 0}
 
 
+def _export_stem(task_id):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)[:100] or "all"
+
+
+def _log_text(pages):
+    for page in pages:
+        lines = []
+        for row in page:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["ts"]))
+            lines.append(f"{stamp} | {row['level']} | {row['stage']} | {redact(row['message'])}\n")
+        yield "".join(lines)
+
+
+def _log_json(pages):
+    total = 0
+    yield '{"items":['
+    for page in pages:
+        entries = (json.dumps(main._event_view(row), ensure_ascii=False, separators=(",", ":"))
+                   for row in page)
+        yield ("," if total else "") + ",".join(entries)
+        total += len(page)
+    yield '],"total":' + str(total) + '}'
+
+
 @router.get("/api/tasks/{task_id}/logs")
 def task_logs(task_id: str):
-    db = main.db
-    if not db.get_task(task_id):
+    if not main.db.get_task(task_id):
         raise HTTPException(status_code=404, detail="任务不存在")
-
-    def lines():
-        after = 0
-        while True:
-            rows = db.list_events(task_id, after_id=after, limit=1000)
-            if not rows:
-                break
-            for row in rows:
-                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["ts"]))
-                yield f"{stamp} | {row['level']} | {row['stage']} | {redact(row['message'])}\n"
-            after = rows[-1]["id"]
-
-    return StreamingResponse(lines(), media_type="text/plain; charset=utf-8",
-                             headers={"Content-Disposition": f'attachment; filename="task-{task_id}.log"'})
+    name = f"task-{_export_stem(task_id)}.log"
+    pages = main.db.event_pages(task_id)
+    return StreamingResponse(_log_text(pages), media_type="text/plain",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/api/events/export")
 def events_export(format: str = "json", task_id: str = "",
                   since: float = 0, until: float = 0):
-    """事件导出（v2.4.0 T12）：JSON 完整事件数组 / txt 文本渲染，支持时间窗。
-
-    跨任务：task_id 为空导出全部任务（同步哨兵行 task_id="0" 一并包含）。
-    """
-    db = main.db
+    """按任务和时间范围导出事件。文本和 JSON 共用相同的游标和脱敏逻辑。"""
     fmt = (format or "json").lower()
     if fmt not in ("json", "txt"):
         raise HTTPException(status_code=422, detail="format 仅支持 json 或 txt")
-
-    def _rows():
-        after = 0
-        while True:
-            if task_id:
-                rows = db.list_events(task_id, after_id=after, limit=1000,
-                                      since=since or 0, until=until or 0)
-            else:
-                rows = db.events_window(since=since or 0, until=until or 0,
-                                        after_id=after, limit=1000)
-            if not rows:
-                return
-            yield from rows
-            after = rows[-1]["id"]
-
-    if fmt == "txt":
-        def txt_lines():
-            for row in _rows():
-                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["ts"]))
-                yield f"{stamp} | {row['level']} | {row['stage']} | {redact(row['message'])}\n"
-
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        name = f"events-{task_id or 'all'}-{stamp}.txt"
-        return StreamingResponse(txt_lines(), media_type="text/plain; charset=utf-8",
-                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
-
-    items = []
-    for row in _rows():
-        view = main._event_view(row)
-        from ..presentation import describe as _present
-        view["presentation"] = _present(view["event"], view["message"],
-                                        level=view["level"], stage=view["stage"],
-                                        payload=view["payload"])
-        view["narrative"] = narrative.describe(view["event"], view["message"],
-                                               level=view["level"], stage=view["stage"],
-                                               payload=view["payload"])
-        items.append(view)
+    pages = main.db.event_pages(task_id, since, until)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    name = f"events-{task_id or 'all'}-{stamp}.json"
-    payload_bytes = json.dumps({"total": len(items), "items": items},
-                               ensure_ascii=False).encode("utf-8")
-    return Response(payload_bytes, media_type="application/json; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    name = f"events-{_export_stem(task_id)}-{stamp}.{fmt}"
+    body = _log_json(pages) if fmt == "json" else _log_text(pages)
+    return StreamingResponse(body, media_type="application/json" if fmt == "json" else "text/plain",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 # ---------------- 历史 ----------------
@@ -366,8 +369,7 @@ def completed_tasks(feature: str = "", account_id: str = "", q: str = "",
     已结束任务的完整视图（「已结束」页签数据源）
 
     与 /api/history 的区别：这里逐条补充逐题汇总、耗时、结果说明与考试信息，
-    用于集中展示「各种已完成的具体信息」。明细事件按任务各查一次，
-    不在循环里拉全量事件。
+    批量读取逐题明细和任务计划，包含未成功的终态任务。
 
     status 支持按终态过滤（succeeded/failed/stopped/interrupted，可逗号分隔）；
     为空时返回全部终态。分页语义在过滤后依然成立——前端不再需要先取 200 条
@@ -382,5 +384,6 @@ def completed_tasks(feature: str = "", account_id: str = "", q: str = "",
     # T5：逐题明细一次批量预取（每任务最近 ANSWER_EVENT_LIMIT 条），消灭逐行 _task_answers
     answer_map = db.answers_batch([row["id"] for row in rows], main.ANSWER_EVENT_LIMIT)
     batch = main._batch_info(rows)
-    views = [main._completed_view(row, answer_map.get(row["id"]), batch) for row in rows]
+    precomputed = main._unfinished_units_batch(rows)
+    views = [main._completed_view(row, answer_map.get(row["id"]), batch, precomputed) for row in rows]
     return {"total": db.count_tasks(filters), "items": views}

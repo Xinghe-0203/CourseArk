@@ -137,10 +137,10 @@ def test_paused_handle_yields_slot(manager):
 
     handle.status = "paused"
     assert manager._active_slots() == 0  # 暂停让出槽位
-    assert _SLOT_EXEMPT_STATUSES == ("paused", "pausing")
+    assert _SLOT_EXEMPT_STATUSES == ("paused",)
 
     handle.status = "pausing"
-    assert manager._active_slots() == 0
+    assert manager._active_slots() == 1  # 未收到暂停确认，Worker 仍可能发出请求
 
     handle.status = "running"
     assert manager._active_slots() == 1

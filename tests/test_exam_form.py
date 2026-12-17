@@ -1,9 +1,9 @@
-"""考试页解析（core.exam_form）的单元测试。
+"""考试页解析（courseark.content.exam_form）的单元测试。
 
 所有夹具均为合成 HTML，不含任何真实账号/学号/页面内容。
 """
 
-from core import exam_form
+from courseark.content import exam_form
 
 # 变体一：新版页面（与作业页同构，work_form 直接可解析）
 NEW_STYLE_HTML = """

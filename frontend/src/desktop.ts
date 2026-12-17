@@ -53,6 +53,6 @@ export function openDesktopVerify(payload: DesktopVerifyPayload): Promise<boolea
 /** T16：订阅验证窗捕获的答题页地址；非桌面环境不会收到回调。 */
 export function onDesktopVerifyCaptured(
   handler: (data: DesktopVerifyCaptured) => void,
-): void {
-  desktopBridge()?.onVerifyCaptured(handler);
+): (() => void) | undefined {
+  return desktopBridge()?.onVerifyCaptured(handler);
 }

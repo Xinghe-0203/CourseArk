@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from .. import __version__, paths
+from ..database import SCHEMA_VERSION
 from .. import main
 
 router = APIRouter()
@@ -26,7 +27,7 @@ def health(request: Request):
         "data_dir": paths.DATA_DIR,
         "source_cli_dir": paths.SOURCE_CLI_DIR,
         "source_cli_writable": False,
-        "schema_version": 1,
+        "schema_version": SCHEMA_VERSION,
         "worker_runner": os.path.exists(paths.WORKER_RUNNER),
         "scheduler": main.manager.snapshot(),
         "sse_subscribers": main.hub.subscriber_count(),
@@ -54,11 +55,16 @@ def request_shutdown(request: Request):
     if server is None:
         raise HTTPException(status_code=503, detail="服务尚未就绪")
     server.should_exit = True
+    cancel = getattr(request.app.state, "cancel_startup", None)
+    if cancel is not None:
+        cancel.set()
+    main.manager.request_shutdown()
     return {"ok": True}
 
 
 @router.get("/api/events/stream")
-async def stream(request: Request, last_event_id: int = Query(default=0, ge=0)):
+async def stream(request: Request, last_event_id: int = Query(default=0, ge=0),
+                 tail: int = 0):
     header = request.headers.get("last-event-id")
     if header is not None:
         try:
@@ -67,7 +73,14 @@ async def stream(request: Request, last_event_id: int = Query(default=0, ge=0)):
                 raise ValueError
         except ValueError:
             raise HTTPException(status_code=400, detail="无效的事件游标")
-    subscriber = main.hub.subscribe()
+    if tail < 0 or tail > 2000:
+        raise HTTPException(status_code=400, detail="初次回放条数应在 0 到 2000 之间")
+    if last_event_id > 2 ** 63 - 1:
+        raise HTTPException(status_code=400, detail="无效的事件游标")
+    state = getattr(getattr(request, "app", None), "state", None)
+    server = getattr(state, "uvicorn_server", None)
+    hub = main.hub
+    subscriber = hub.subscribe()
 
     async def generator():
         cursor = last_event_id
@@ -94,8 +107,10 @@ async def stream(request: Request, last_event_id: int = Query(default=0, ge=0)):
             yield main._sse(record)
 
         try:
-            # 先订阅再读取数据库，期间发生的事件由游标去重。
-            while True:
+            # 初次打开页面仅回放最近一段。断线重连的显式游标优先，始终完整续传。
+            if not cursor and tail:
+                cursor = main.db.cursor_before_latest(tail)
+            while not getattr(server, "should_exit", False):
                 rows = main.db.events_after(cursor, limit=500)
                 if not rows:
                     break
@@ -104,11 +119,13 @@ async def stream(request: Request, last_event_id: int = Query(default=0, ge=0)):
                     yield main._sse(main._event_view(row))
                 await asyncio.sleep(0)
             # 同步服务等内存事件保留兼容；数据库事件已经发送过则跳过。
-            backlog = main.hub.replay_since(cursor, limit=2000)
+            if getattr(server, "should_exit", False):
+                return
+            backlog = hub.replay_since(cursor, limit=2000)
             for record in backlog:
                 async for chunk in ordered(record):
                     yield chunk
-            while True:
+            while not getattr(server, "should_exit", False):
                 if await request.is_disconnected():
                     break
                 try:
@@ -122,7 +139,7 @@ async def stream(request: Request, last_event_id: int = Query(default=0, ge=0)):
                 async for chunk in ordered(record):
                     yield chunk
         finally:
-            main.hub.unsubscribe(subscriber)
+            hub.unsubscribe(subscriber)
 
     return StreamingResponse(generator(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache",

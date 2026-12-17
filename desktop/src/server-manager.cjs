@@ -78,7 +78,9 @@ async function startBackend({
   let exit = null;
   let resolveExit;
   const exited = new Promise((resolve) => { resolveExit = resolve; });
+  // 嵌入式解释器可能忽略 PYTHON* 环境变量，启动选项也要显式传入。
   const child = spawnImpl(pythonPath, [
+    "-B", "-u", "-X", "utf8",
     path.join(appRoot, "run.py"), "--host", "127.0.0.1", "--port", String(port),
   ], {
     cwd: appRoot,
@@ -160,7 +162,8 @@ async function stopBackend({
   baseUrl,
   shutdownToken,
   fetchImpl = globalThis.fetch,
-  graceMs = 15_000,
+  // 后端发送停止指令后为全部 Worker 共用 25 秒宽限时间，再等待监控线程和数据库关闭。
+  graceMs = 35_000,
   taskkillImpl = runTaskkill,
 }) {
   if (!child || isProcessExited(child)) return;

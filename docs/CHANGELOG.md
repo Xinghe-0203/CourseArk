@@ -1,12 +1,25 @@
-# 课舟 CourseArk 变更日志
+# 课舟 CourseArk 更新日志
 
-> 本文档是 **v2.1 起的完整变更历史**，按版本倒序排列（最新在最前）。
-> 历史版本各自独立的 `release-*.md` 已全部合并至此并删除，内容未丢弃。
-> 架构与实现说明见 [`docs/architecture.md`](architecture.md)；
-> 协议调研见 [`docs/research-exam.md`](research-exam.md)、[`docs/research-github.md`](research-github.md)。
->
-> 跨版本的通用约定（数据目录、安装方式、平台风控边界、验证环境）集中写在文末
-> 「[跨版本通用说明](#跨版本通用说明)」，各版本中不再重复。
+[使用说明](../README.md) · [架构与开发指南](architecture.md) · [所有发行版](https://github.com/Xinghe-0203/CourseArk/releases)
+
+## v3.1.0 · 重试保留原日志，课程与任务按班级隔离
+
+**升级前请退出旧版并备份完整数据目录。** Windows 安装版和便携版共用 `%APPDATA%\AutoCxWebUI`，网页版默认使用项目下的 `data/`。首次启动会将本地数据库升级至版本 4。
+
+### 任务与课程
+
+- 在重试任务的详情中点击「查看原任务日志」，可以回查、筛选并下载上一次的日志。相同参数的任务不重复排队，选择范围冲突时会明确提示。
+- 只有在后台确认暂停后才释放并发名额。继续执行时复查同账号任务和并发上限，忽略迟到的旧回执。
+- 同一门课在不同班级的目录和进度分开保存。同步中断时保留上次可信进度，显示需要刷新的课程。
+
+### 稳定性与隐私
+
+- 区分域名解析失败、连接中断、平台拒绝访问与请求过频。任务共享平台冷却时间。提交结果不明确时，请先在平台核对记录。
+- 题库导入支持预览和批量去重，写入失败会回滚。修复窗口重启、登录缓存串用与退出后残留进程的问题。
+- 四类后台作业共用独立的 CourseArk 引擎。凭据通过管道传递，停止写入临时作业文件。本机账号和设置仍需妥善保管。
+- 新增 `python tools/audit_logs.py`，可统计日志中的故障类别，输出不含原文与文件名。更新使用截图和开发指南。
+
+**离线验收**　Windows x64 本地通过 912 项 Python 测试、54 项前端测试、19 项桌面端测试、26 项浏览器检查及 53 项模拟接口检查。另有 1 项 POSIX 路径测试在 Windows 跳过。
 
 ---
 
@@ -54,7 +67,7 @@
 
 ### 二、任务管理补齐
 
-- **失败原因具体到任务点**：Worker 的 `work_result` 现在统一携带 `detail`（`cli_copy/core/runtime.py` 在 `emit` 处兜底补齐），Web 进程把「哪些任务点没完成、为什么」汇成一句话：`storage.work.units` 的 `detail` → `work_progress.failure_summary`。
+- **失败原因具体到任务点**：Worker 的 `work_result` 现在统一携带 `detail`（`courseark/runtime.py` 在 `emit` 处兜底补齐），Web 进程把「哪些任务点没完成、为什么」汇成一句话：`storage.work.units` 的 `detail` → `work_progress.failure_summary`。
   - 任务列表新增 `issues: {count, summary}`；任务详情新增 `units`（计划顺序、状态、说明）与 `issues.items`；`error` 里笼统的「部分内容未完成，请在任务详情查看具体问题」会被替换成具体原因（旧任务在读取时同样替换）。
   - 单元没有说明时按状态给出默认解释（未处理/受阻/跳过…），不会出现「只知道没完成、不知道为什么」。
 - **定时开始**：`tasks.not_before`（新列，旧库自动升级）；创建任务可带 `not_before`，`POST /api/tasks/{id}/schedule` 可改可取消；调度器只取已到时间的 pending；任务视图带 `not_before`、排队信息 `queue: {position, reason, label}`（reason：`scheduled` / `account_busy` / `slots_full` / `starting`）。
@@ -136,8 +149,8 @@
 16. **页内打开的弹窗被外壳的 `inert` 冻住**（用户反馈「这个页面点击无任何反应」）：外壳在弹窗打开时给整页加 `inert`，而「添加账号 / 导入题库 / 清理历史 / 定时开始」四个对话框是在页面组件里渲染的，于是弹窗自己也被冻结——看得见、点不动。`ModalShell` 改为 Teleport 到 `body`，`inert` 只作用于页面背景；验收脚本补了「空表单点添加必须报字段原因」「页签/确认框/清理历史/定时弹窗必须可交互」的断言。
 17. **添加账号的「添加」按钮空表单时被静默禁用**：点击没有任何反馈。改为按钮始终可点（保存中除外），点击时校验并在字段下方写明原因、聚焦第一个无效字段。
 18. **「快速完成」视频实际从未生效**（重要）：`deal_video` 用 `logger.contextualize(instant_probe=True)` 包住快速完成探测，但 v2.4.0 把日志切到 `_ModuleLogger` 后没有这个方法 → AttributeError 被内层 `except` 当成探测失败 → **instant/hybrid 一律回退真实播放**（一个 10 分钟的视频就真播 10 分钟）。补上线程本地的 `runtime.contextualize()`，并让 loguru 桥接按同一上下文过滤探测日志；instant 探测现在真的执行（hybrid 先试快速完成，失败才按真实时长）。
-19. **任务点计数只在整门课结束时一次性上报**：总览「今日任务点」与任务详情「任务点完成」在长课程运行期间一直显示 0（用户反馈「完成任务点貌似不会计数」，实机 72 个任务点、跑 18 分钟后仍是 0）。改为每个任务点完成即计数：`CourseExecution.result` / `DealVideo.batch_run_videos` 逐项调用 `ui.count_success/failed/skipped`，`TaskStatsUI` 加锁并保持快照顺序；删除收尾的 `record_course_result` 补报，避免双计。
-20. **所有任务点一上来就被标成「进行中」**：`CourseExecution` 在发现阶段给每个 job 都发 `work_started`（视频/测验其实只是入队），实机 72 个任务点瞬间 71 个「进行中」。改为视频在真正开始播放时上报（`DealVideo._process_video`）、测验在作答前上报；排队中的任务点在列表里显示「未开始/未处理」。
+19. **任务点计数只在整门课结束时一次性上报**：总览「今日任务点」与任务详情「任务点完成」在长课程运行期间一直显示 0（用户反馈「完成任务点貌似不会计数」，实机 72 个任务点、跑 18 分钟后仍是 0）。改为每个任务点完成即计数：`CourseExecution.result` / `VideoBatch.batch_run_videos` 逐项调用 `ui.count_success/failed/skipped`，`TaskProgress` 加锁并保持快照顺序；删除收尾的 `record_course_result` 补报，避免双计。
+20. **所有任务点一上来就被标成「进行中」**：`CourseExecution` 在发现阶段给每个 job 都发 `work_started`（视频/测验其实只是入队），实机 72 个任务点瞬间 71 个「进行中」。改为视频在真正开始播放时上报（`VideoBatch._process_video`）、测验在作答前上报；排队中的任务点在列表里显示「未开始/未处理」。
 21. **任务日志文件长期 0 字节**：`add_file_logger` 挂的是 loguru 文件 sink，但 CLI 日志全部走 `runtime.logger → EventSink`，loguru 收不到任何记录。文件日志改为 `EventSink(file_path=…)` 直接写（脱敏、10 MB 滚动、退出关闭），worker 启动时清理超过保留期的旧日志；新增端到端测试验证 `data/logs/<task>.log` 有内容。
 22. **长视频期间「当前动态」看起来不更新**：live 快照只取业务事件，「当前动作」会十分钟停在上一段业务结果；任务详情「最近动态」也不含播放进度，且日志事件会把任务阶段覆盖成 `log`。改为「业务事件 / 播放进度」取更新时间较新的一条，任务详情把「现在 · 正在播放 …（已用时/预计剩余）」并入动态面板，并忽略日志类事件的 stage 覆盖。
 23. **点了「重新执行」详情抽屉还停在旧任务上**（用户反馈）：`retry` 只是新建一个排队任务，抽屉仍显示原任务的「任务未完成的部分」与「重新执行」按钮，看起来像没生效。现在重新执行/对已结束任务继续成功后，抽屉自动切换到新任务（排队中），提示条说明「已打开新任务的详情；原任务保留在历史记录里」；任务详情在 `detailTaskId` 变化时立即重新加载。验收脚本补了对应断言（22/22）。
@@ -154,7 +167,7 @@
 
 ### 六、测试与验收（本机实测）
 
-- 后端：`pytest tests cli_copy/tests -q` → **686 passed, 2 skipped**（基线 598；新增 `tests/test_v3_backend.py`、`tests/test_v3_tasks.py` 及网络/计数相关用例）。
+- 后端：`pytest tests -q` → **686 passed, 2 skipped**（基线 598；新增 `tests/test_v3_backend.py`、`tests/test_v3_tasks.py` 及网络/计数相关用例）。
 - 桌面端通过 9 项单元测试。
 - 前端：`vitest run` → **43 passed**；`vue-tsc --noEmit` 通过；`vite build` 通过（产物入库 `webui_static/vue/`）。
 - 界面验收：`python tools/vue_check.py` → **24/24 通过**（含明/暗主题截图与「执行记录 / 任务点页签」断言，输出 `docs/vue-validation/`）。
@@ -209,7 +222,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 
 ### 三、修法
 
-1. **反爬冷却跨进程共享**（`cli_copy/core/request_client.py`）
+1. **反爬冷却跨进程共享**（`courseark/platform/http.py`）
    - 冷却截止时间与连续计数写入 `<数据目录>/antispider_state.json`
      （原子替换写，0.5s 读取缓存避免高频 stat）。
    - `_throttle` / `needs_manual_verification` / `antispider_until` 全部读共享值；
@@ -228,7 +241,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
     状态文件，A 触发 3 次后 B 也立刻判定需要验证；清零后两边一起恢复。
   - `test_retry_is_idempotent_while_a_replacement_is_queued`：连续 retry 三次只得到
     一个 pending 任务。
-- 全量：`pytest tests cli_copy/tests -q` → **599 passed, 1 skipped**；
+- 全量：`pytest tests -q` → **599 passed, 1 skipped**；
   `npm --prefix frontend test` → 50 passed；`tools/ui_check.py` → 64 项全通过；
   `tools/smoke_test.py --mock` → 53 通过 0 失败。
 
@@ -268,20 +281,20 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 
 ### 三、修法
 
-- `cli_copy/core/request_client.py`
+- `courseark/platform/http.py`
   - UA 改为**进程内固定**（`_fixed_ua`），`rotate_ua` 只决定跨进程是否可能不同；
     同一会话内不再跳变。已有显式 UA 不被覆盖。
   - 新增连续反爬计数 `_antispider_streak`：200 正常返回即清零；
     第 1 次常规冷却，第 2 次起**冷却翻倍**（最长 8×），达到
     `ANTISPIDER_GIVE_UP_AFTER = 3` 时置 `needs_manual_verification`，不再冷却重试。
-- `cli_copy/functions/deal_course.py`
+- `courseark/execution/chapters.py`
   - `_safe_doGet` 在连续反爬达到阈值时立即放弃本页，日志写明「需要人工验证」；
   - `deal_chapter` 一旦判定需要验证，就置 `antispider_blocked` 并发
     `antispider_required` 事件（level=error），**不再继续翻页**。
-- `cli_copy/functions/course_execution.py`：发现阶段被判定需验证时**直接终止整门课**，
+- `courseark/execution/course.py`：发现阶段被判定需验证时**直接终止整门课**，
   抛 `AntispiderException("连续 N 次触发平台反爬验证，请在学习通完成人机验证后再执行")`，
   剩余章节不再逐页撞墙。
-- `cli_copy/functions/deal_video.py`：视频上报的重试同样遵守该判定。
+- `courseark/execution/video.py`：视频上报的重试同样遵守该判定。
 - `app/task_manager.py`：**同账号串行**。调度时跳过「该账号已有非暂停任务的 pending 行」，
   不同账号之间仍可并行（`_busy_accounts()`）。这条把同 Cookie 的请求速率压回单任务水平。
 - `app/presentation.py` / `app/narrative.py`：新增 `antispider_required` 分类与叙事
@@ -300,7 +313,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
   - `test_antispider_streak_escalates_and_gives_up`（冷却升级 + 200 清零）
   - `test_same_account_runs_one_task_at_a_time`（同账号串行、跨账号并行）
   - `test_antispider_required_event_is_visible_with_action`（可见告警 + 动作提示）
-- 全量：`python -m pytest tests cli_copy/tests -q` → **597 passed, 1 skipped**；
+- 全量：`python -m pytest tests -q` → **597 passed, 1 skipped**；
   `npm --prefix frontend test` → 50 passed；`python tools/ui_check.py` → **64 项全通过**；
   `python tools/smoke_test.py --mock` → 53 通过 0 失败。
 - 顺手修掉 smoke 里一个长期不稳的断言：SSE backlog 原先固定 `sleep(1.5)` 后立刻取数，
@@ -328,7 +341,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 
 ### 二、修法：在解析、作答、缓存三层同时拦截
 
-- 新增 `cli_copy/core/answer_quality.py`：识别私用区/替换符/康熙部首/兼容表意、
+- 新增 `courseark/content/answer_quality.py`：识别私用区/替换符/康熙部首/兼容表意、
   控制字符、常见 mojibake，以及 GB2312 之外的生僻字（数量 ≥3 且占比 ≥30%，
   且至少一个「GB2312 与 Big5 都装不下」的强证据字）。第三个条件是防误杀的关键：
   纯繁体文本（`社會主義核心價值觀`、`液壓傳動系統`）trad 占比很高但 exotic 为 0，
@@ -431,14 +444,14 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 - 打包内容抽查：`webui_static/vue/assets/index-*.js` 含本轮全部新增文案
   （今日统计「完成任务点」、登录三态「登录失败/已验证」、乱码清理「疑似乱码」、
   导出缓存下拉、详情抽屉操作、`include_live=1`）；`app/routes/tasks.py` 含
-  `include_live`、`cli_copy/core/answer_quality.py` 与 `clean_anomalies` 均已入包；
+  `include_live`、`courseark/content/answer_quality.py` 与 `clean_anomalies` 均已入包；
   `app.asar` 的 `package.json` 版本为 2.5.3、`server-manager.cjs` 含新环境变量。
 - 冒烟：`npm --prefix desktop test` 8 项、`smoke:runtime`、`smoke:packaged`
   全部通过（打包版能加载 Vue 并正常停掉 Python 后端）。
 
 ### 七、验证
 
-- `python -m pytest tests cli_copy/tests -q`：**593 passed, 1 skipped**（新增 14 个用例：乱码识别（含纯繁体不误判）、
+- `python -m pytest tests -q`：**593 passed, 1 skipped**（新增 14 个用例：乱码识别（含纯繁体不误判）、
   缓存命中拒绝、写入拒绝、清理接口、短题号兜底、页面空数为 0 时的填空回退、
   `_answerable` 拒绝残留题干、`/api/tasks?include_live=1` 快照）。
 - `npm --prefix frontend run build`：`vue-tsc --noEmit` + Vite 构建通过。
@@ -453,11 +466,11 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 
 | 文件 | 改动 |
 | --- | --- |
-| `cli_copy/core/answer_quality.py` | 新增：乱码/生僻残留检测（码位区段 + 汉字统计特征） |
-| `cli_copy/core/work_form.py` | 题干/选项残留标 `unreadable`；短题号兜底；空数为 0 时回退 |
-| `cli_copy/functions/deal_exam.py` | `_answerable` 第二道闸，覆盖旧解析器入口 |
-| `cli_copy/core/answer_validation.py` | 填空题/简答题答案含残留时判无效 |
-| `cli_copy/utils/question_bank.py` | `lookup`/`save`/`batch_save` 跳过异常记录 |
+| `courseark/content/answer_quality.py` | 新增：乱码/生僻残留检测（码位区段 + 汉字统计特征） |
+| `courseark/content/work_form.py` | 题干/选项残留标 `unreadable`；短题号兜底；空数为 0 时回退 |
+| `courseark/execution/work.py` | `_answerable` 第二道闸，覆盖旧解析器入口 |
+| `courseark/content/answer_validation.py` | 填空题/简答题答案含残留时判无效 |
+| `courseark/answers/cache.py` | `lookup`/`save`/`batch_save` 跳过异常记录 |
 | `app/question_bank_manager.py` | `suspicious` 统计、`quality` 行内原因、`clean_anomalies` |
 | `app/routes/bank.py` | 新增 `DELETE /api/question-bank/anomalies` |
 | `app/routes/tasks.py` · `app/main.py` | `/api/tasks?include_live=1` 批量 live 快照 + `LIVE_STATUSES` |
@@ -474,7 +487,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 | `frontend/src/components/AccountWorkspace.vue` · `views/CompletedView.vue` · `styles/{shell,windows}.css` | 手机端布局与浮层修正 |
 | `frontend/vite.config.ts` · `vitest.setup.ts` | Node 26 实验性 localStorage 的测试 polyfill |
 | `tools/ui_seed.py` · `tools/vue_check.py` | 乱码缓存样例、登录三态种子与新增断言（64 项） |
-| `tests/test_answer_quality.py` · `tests/test_work_form.py` · `cli_copy/tests/test_core_behaviors.py` · `tests/test_api.py` | 14 个新用例 |
+| `tests/test_answer_quality.py` · `tests/test_work_form.py` · `tests/engine/test_core_behaviors.py` · `tests/test_api.py` | 14 个新用例 |
 
 ---
 
@@ -491,34 +504,34 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
   mojibake（`Ã Â â€ ï¼`）、控制字符、`\uXXXX` / `&#NNN;` 转义 —— **五类全部 0 命中**。
 - 841 条 `answer_result` 的 `answer` 字段：582 条非空答案、**0 条含异常字符**，
   327 个非 ASCII 字符全部落在 CJK / 全角 / 中文标点区。
-- `answer` 干净的原因：`cli_copy/core/answer_validation.py` 的 `normalize_answer`
+- `answer` 干净的原因：`courseark/content/answer_validation.py` 的 `normalize_answer`
   第一步就是 `unicodedata.normalize("NFKC", answer)`，答案侧本来就会归一。
 - 题干侧统计：`answer_result` 的 `question` 字段里 **114 条含康熙部首**、
   **9 条含部首补充区字符**；11-07 有 119/546 条，11-10 只剩 2/295 条。
 
 ### 二、根因：参考表里只有部首码位，没有汉字孪生
 
-- `cli_copy/resource/font_map_table.json`（30,884 条）是 `字形名 → 轮廓哈希` 表，
+- `courseark/resources/font_map_table.json`（30,884 条）是 `字形名 → 轮廓哈希` 表，
   其中 `uni2F00–uni2FDF`（康熙部首）209 条、`uni2E80–uni2EFF`（部首补充）114 条。
 - 对每个部首码位的哈希在表内找同哈希的其他字形名：**有 CJK 孪生 0 条、无孪生 323 条**
   —— `uni2F64`（⽤）的哈希唯一对应部首，`uni7528`（用）**根本不在表里**。
   所以 `_load_reference_map` 按 `chr(int(glyph_name[3:], 16))` 建映射时，
   轮廓命中必然解出部首，不是「取首个取错」。
-- `cli_copy/core/work_form.py` 早在 v2.5.0（`c2b80b4`）就有 `_normalize_radicals`，
+- `courseark/content/work_form.py` 早在 v2.5.0（`c2b80b4`）就有 `_normalize_radicals`，
   但 `_RADICAL_RE` 只写了 `[\u2F00-\u2FD5\uF900-\uFAD9]`，**不含 U+2E80–U+2EFF**
   —— 这就是 11-10 仍有 `常⻅热处理缺陷` 被判不可读的原因。
-- 位图兜底不背这个锅：`cli_copy/resource/font_ref_cx.bin`（7,027 条码位）里
+- 位图兜底不背这个锅：`courseark/resources/font_ref_cx.bin`（7,027 条码位）里
   康熙部首 0、部首补充 0、常规汉字 6,763，`core/font_bitmap.py` 只会返回常规汉字。
 
-### 三、修法：新建 `cli_copy/core/text_norm.py`，在解码源头归位
+### 三、修法：新建 `courseark/content/text_norm.py`，在解码源头归位
 
 - `normalize_radicals(value)`：只处理 `U+2E80–U+2EFF`、`U+2F00–U+2FDF`、`U+F900–U+FAD9`
   三段；康熙部首与兼容表意区走 `unicodedata.normalize("NFKC", ch)`
   （实测 `U+2F00–U+2FDF` 可映射 214/224），部首补充区走内置 `_SUPPLEMENTAL` 表
   （114 条，NFKC 只能覆盖 2 条，必须手工给目标字，简体优先）。函数幂等。
-- `cli_copy/core/work_form.py`：删掉自己的 `_RADICAL_RE` 与函数体，
+- `courseark/content/work_form.py`：删掉自己的 `_RADICAL_RE` 与函数体，
   `_normalize_radicals = normalize_radicals` 转发；`norm_text` 调用点不变。
-- `cli_copy/core/font_decoder.py`：`_build_mapping_via_contour` 命中参考表时先
+- `courseark/content/font_decoder.py`：`_build_mapping_via_contour` 命中参考表时先
   `normalize_radicals(...)` 再写进 `char_map`；位图兜底 `decode_characters` 的结果
   同样逐条归位。这样题干、选项、答题缓存的 key 从源头就是干净汉字。
 
@@ -529,15 +542,15 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 - `U+2F3E ⼾` 的 NFKC 结果是 `U+6236 戶`（繁体）而非简体「户」，按 Unicode 标准行为保留。
 - 新增 `tests/test_text_norm.py`（6 个用例）：康熙部首、部首补充区、兼容表意区、
   纯文本原样、幂等性、以及「`parse_questions` 输出的题干与选项不含 U+2E80–U+2FDF」。
-- 全量回归：`python -m pytest tests cli_copy\tests -q` → **579 passed, 1 skipped**。
+- 全量回归：`python -m pytest tests -q` → **579 passed, 1 skipped**。
 
 ### 改动文件（v2.5.2，摘要）
 
 | 文件 | 改动 |
 | --- | --- |
-| `cli_copy/core/text_norm.py` | 新增，部首码位归位（康熙部首 NFKC + 部首补充手工表） |
-| `cli_copy/core/work_form.py` | 删除本地 `_RADICAL_RE`，改为转发 `normalize_radicals` |
-| `cli_copy/core/font_decoder.py` | 轮廓映射与位图兜底的解码结果在源头归位 |
+| `courseark/content/text_norm.py` | 新增，部首码位归位（康熙部首 NFKC + 部首补充手工表） |
+| `courseark/content/work_form.py` | 删除本地 `_RADICAL_RE`，改为转发 `normalize_radicals` |
+| `courseark/content/font_decoder.py` | 轮廓映射与位图兜底的解码结果在源头归位 |
 | `tests/test_text_norm.py` | 新增 6 个用例，含题干/选项无部首的断言 |
 
 ---
@@ -554,7 +567,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
   `2.9 章节测验` 识别 10 题只答出 3 题，`3.7 / 6.13 / 9.7 / 10.7 / 11.13` 各少 1 题。
 - 全库统计（`task_events` 里 `exam_stats` 的 `提交结果`）：**全题成功 25 次、全失败 35 次、
   部分成功 0 次** —— 只要答出的题数少于页面题数，提交必被拒。
-- 根因：`cli_copy/core/work_form.py` 的 `build_submission` 把 `answerwqbid` 拼成
+- 根因：`courseark/content/work_form.py` 的 `build_submission` 把 `answerwqbid` 拼成
   「**已作答**题号 + 尾逗号」，而页面 `ready2Submit()` 填的是「**全部**题号 + 尾逗号」
   （`docs/research-github.md` 抓包与 SuperAutoStudy `Decode.java:331-336` 均如此，
   `docs/architecture.md` 与旧 CHANGELOG 也一直写着「全部题号」）。
@@ -570,7 +583,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 - 现象：`液压与气动传动` 的 `1.1 液压传动工作原理与系统组成` 10 题全部
   `status: unreadable`、`note: 选择题未解析出选项`，其中题干是
   「液压系统由哪几部分组成？各部分的作用是什么？」——明明是问答题。
-- 根因：`cli_copy/core/work_form.py` 的 `parse_questions` 只看题型文字与选项，
+- 根因：`courseark/content/work_form.py` 的 `parse_questions` 只看题型文字与选项，
   页面把主观题标成 `typename="单选题"` 且无 `li.option` 时直接判不可读，
   整道题被丢弃，进而题目答不全（触发上面的 code-2），或 0 题可答时连提交都不发。
 - 修法：判不可读前先看有没有作答控件——有 `textarea` / `contenteditable` 就按
@@ -591,7 +604,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 - 现象：`新编大学生军事课教程（2019新大纲）` 10 个直播任务点全部 `failed`——
   7 个 `saveTimePc` 一律回 `@fail`（全库 `@success` 0 次），3 个在 `liveinfo` 阶段
   `duration` 就是 `None/<=0`（未开播或已结束）。
-- 根因：`cli_copy/models/media.py` 的基类只保留 `User-Agent`，Referer 被丢掉；
+- 根因：`courseark/platform/media/base.py` 的基类只保留 `User-Agent`，Referer 被丢掉；
   `live.do_finish()` 因此只带 UA 打 `zhibo.chaoxing.com/saveTimePc`（跨域 GET）。
 - 修法：`do_finish()` 显式补 `Referer: mooc1.chaoxing.com/ananas/modules/live/index.html`、
   `X-Requested-With`、`Accept`；`liveinfo` 无时长时记 `skipped`（新增 `Live.skipped`），
@@ -600,7 +613,7 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 
 ### 五、失败原因不再是同一句「部分内容未完成」
 
-- `cli_copy/functions/course_execution.py` 新增 `_quiz_blocked_reason(result)`，
+- `courseark/execution/course.py` 新增 `_quiz_blocked_reason(result)`，
   按「平台拒绝 / 题干选项未识别 / 部分题未被接受 / 平台未确认」四档给出具体说明；
   `deal_exam` 在六个提交失败分支各写 `self.submit_error`（提交前校验未通过、
   平台未返回响应、触发反爬、平台拒绝提交（附 msg）、返回内容无法解析、请求异常），
@@ -610,10 +623,10 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 
 ### 六、验证
 
-- `python -m pytest tests cli_copy\tests -q` → **573 passed, 1 skipped**（本轮前 559）。
+- `python -m pytest tests -q` → **573 passed, 1 skipped**（本轮前 559）。
 - 新增回归测试：`tests/test_work_form.py` 3 个（部分作答仍提交全部题号、
   `page_question_ids` 顺序、主观题误标单选可作答）、
-  `cli_copy/tests/test_core_behaviors.py` 1 个（部分作答保留全部页面题号）、
+  `tests/engine/test_core_behaviors.py` 1 个（部分作答保留全部页面题号）、
   `tests/test_modernization.py` 1 个（`api/work` 空壳回退详情页）、
   `tests/test_live_heartbeat.py` 6 个（Referer、拒绝原因、空响应、缺 streamName、
   无时长记 skipped、批量统计不算失败）、`tests/test_course_execution.py` 4 个
@@ -623,12 +636,12 @@ run-ecb3250c6ce8：25 个任务 / 1 门课程
 
 | 文件 | 改动 |
 | --- | --- |
-| `cli_copy/core/work_form.py` | `page_question_ids` 新增；`build_submission` 用全部题号；主观题按填空/简答处理 |
-| `cli_copy/functions/deal_exam.py` | 传 `page_qids`；六个失败分支写 `submit_error`；`api/work` 空壳回退详情页 |
-| `cli_copy/functions/course_execution.py` | `_quiz_blocked_reason` 说清 blocked 原因 |
-| `cli_copy/media/live.py` | 心跳补 Referer；`last_error` / `skipped` |
-| `cli_copy/functions/deal_video.py` | 未开播直播记 `skipped`，不算失败 |
-| `tests/`、`cli_copy/tests/` | 12 个新回归用例 |
+| `courseark/content/work_form.py` | `page_question_ids` 新增；`build_submission` 用全部题号；主观题按填空/简答处理 |
+| `courseark/execution/work.py` | 传 `page_qids`；六个失败分支写 `submit_error`；`api/work` 空壳回退详情页 |
+| `courseark/execution/course.py` | `_quiz_blocked_reason` 说清 blocked 原因 |
+| `courseark/platform/media/live.py` | 心跳补 Referer；`last_error` / `skipped` |
+| `courseark/execution/video.py` | 未开播直播记 `skipped`，不算失败 |
+| `tests/`、`tests/engine/` | 12 个新回归用例 |
 
 ## v2.5.0 · 全面检查与重构、应用内考试验证窗
 
@@ -775,7 +788,7 @@ v2.2.2 的「粘贴答题页地址」在真实考试可用，但用户要在外�
 - **提交网络重试**：提交请求对连接类异常（超时/断连/读响应失败）自动重试一次
   （间隔 2 秒，走可暂停的 sleep）；反爬虫冷却与平台业务拒绝（code-2 等）不重试。
   重复提交同一份表单安全（平台按最后一次保存为准）。
-- 回归：`pytest cli_copy/tests` 38 passed（新增 3 条：批量单次调用、
+- 回归：`pytest tests/engine` 38 passed（新增 3 条：批量单次调用、
   批量全败短路兜底、提交网络重试）、`pytest tests` 515 passed。
 
 ### 八、日志种类补全与课程点/考试稳定性（2026-11 第二轮）
@@ -797,14 +810,14 @@ v2.2.2 的「粘贴答题页地址」在真实考试可用，但用户要在外�
 - 日志审计其余结论：presentation/narrative 对全部 20 种 event×level 组合无分类缺口；
   `exam_stats`/`work_progress` 的可见性牵动实时进度视图且「提交结果」复用同一事件名，
   不做按名隐藏（避免误伤）。
-- 回归：`pytest cli_copy/tests` 40 passed（新增 2 条）、`pytest tests` 517 passed
+- 回归：`pytest tests/engine` 40 passed（新增 2 条）、`pytest tests` 517 passed
   （新增 2 条）、smoke --mock 53 项全过。
 
 ### 九、验证
 
 - `python -m pytest tests -q`：515 passed, 1 skipped（含新增
   `tests/test_session_cookies.py` 6 条）
-- `python -m pytest cli_copy/tests -q`：38 passed（章节测验提交回归 2 条 + 答案归一化/
+- `python -m pytest tests/engine -q`：38 passed（章节测验提交回归 2 条 + 答案归一化/
   题干归一回归 3 条 + 批量作答与提交重试 3 条）
 - `python tools/smoke_test.py --mock`：53 项全过
 - `npm --prefix desktop test`：8 passed；`node --check` main.cjs / preload.cjs 通过
@@ -914,7 +927,7 @@ v2.3.0 已删除通知功能，本轮清掉最后几处遗留：
 ### 五、验证
 
 - `python -m pytest tests -q`：509 passed, 1 skipped
-- `python -m pytest cli_copy/tests -q`：30 passed
+- `python -m pytest tests/engine -q`：30 passed
 - `npm --prefix frontend test`：47 passed
 - `npx vue-tsc --noEmit` 与 `npm --prefix frontend run build`：通过
 
@@ -1203,7 +1216,7 @@ v2.3.0 已删除通知功能，本轮清掉最后几处遗留：
   （视频 / 会话同步 / 目录 / 课程）的配置组装，`session.rotate_ua=False` 必须保留的隐式约定
   显式化；`terminate_gracefully()` 阶梯终止（taskkill 无 /F → CTRL_BREAK → kill）替代各处
   手写的进程收尾；`EventSink` 失败上限 3 次 → `StopRequested`，防止日志通道坏死后无限重试。
-- **配置单源**（`cli_copy/core/config.py` 重写）：纯内存 schema，删除 `load()` / `save()` /
+- **配置单源**（`courseark/config.py` 重写）：纯内存 schema，删除 `load()` / `save()` /
   `_config_path()` 与 YAML 依赖——CLI 不再读写磁盘配置文件，一切以 API 传入为准；
   `set_defaults` → `_normalize_config` 统一钳制与枚举校验；删除 `account.phone/password` 与
   `advanced.log_level/log_file` 死键；`video.max_workers` 默认 8。
@@ -1245,7 +1258,7 @@ v2.3.0 已删除通知功能，本轮清掉最后几处遗留：
   级别 / 关键词检索、分页加载。
 - 死代码清理：`parse_index_list` / `clear_console` / `CookieExpiredException` /
   `VideoException` / `PauseAwareSleep` / 三处未用 `run()`；`tiku` 死分支全删
-  （answer mode 只剩 `ai` / `manual`）；`TaskStatsUI.record_exam_result` 收敛为 6 参。
+  （answer mode 只剩 `ai` / `manual`）；`TaskProgress.record_exam_result` 收敛为 6 参。
 - 事件呈现重写（`app/presentation.py`）：`LOG_CATEGORIES`（关键词→分类）+
   `EVENT_CATEGORIES` + `HIDDEN_EVENTS`（`log` / `task_progress` / `media_progress` /
   `worker_exit` 不再进活动流），`describe()` 纯叙事驱动。
@@ -1270,7 +1283,7 @@ v2.3.0 已删除通知功能，本轮清掉最后几处遗留：
 | 领域 | 文件 |
 |---|---|
 | worker | `worker/common.py` **新增**（build_base_config / terminate_gracefully / EventSink）；四 runner 接入 |
-| CLI | `cli_copy/core/config.py` 重写（纯内存 schema）；18 文件日志改单通道；死代码删除 |
+| CLI | `courseark/config.py` 重写（纯内存 schema）；18 文件日志改单通道；死代码删除 |
 | 后端 | `app/database.py`（批量方法 / 事件缓冲 / CAS / SSE 游标）、`app/main.py`（`/api/overview` 新端点 / 批量预取）、`app/task_model.py`（状态机查表）、`app/presentation.py`（呈现重写） |
 | 前端 | `frontend/src/overview.ts` **新增**；store / App / 总览 / 已完成 / 题库 / 账号 / 任务列表 / 任务详情接真值；`frontend/src/router.ts` **新增**（vue-router@4）；`frontend/src/windows/manager.ts` **新增**（多实例小窗窗口管理）；`views/MiniView.vue` **新增** |
 | 桌面 | `desktop/src/main.cjs`（多窗注册表 / IPC / 生命周期语义）、`preload.cjs`（openWindow / closeWindow） |
@@ -1280,7 +1293,7 @@ v2.3.0 已删除通知功能，本轮清掉最后几处遗留：
 
 - **无破坏性变更**：API 端点只增不改（`/api/overview` 新增；既有端点响应字段只增不减）；
   数据库 Schema 版本不变（`SCHEMA_VERSION = 1`），旧数据无需迁移。
-- CLI 不再读写磁盘配置文件（`cli_copy` 删除 YAML 配置加载）——此前直接编辑 CLI 配置文件的
+- CLI 不再读写磁盘配置文件（`旧版引擎` 删除 YAML 配置加载）——此前直接编辑 CLI 配置文件的
   用法失效，一切配置从应用「偏好设置」下发；`account.phone/password`、
   `advanced.log_level/log_file` 死键被忽略。
 - Electron 小窗 API（`windows:open`）仅桌面端可用；网页端调用 `desktop.ts` 封装会静默降级，
@@ -1311,8 +1324,8 @@ v2.3.0 已删除通知功能，本轮清掉最后几处遗留：
   与总览返回体的 `problems` 字段；`app/task_manager.py` 与 `app/sync_service.py` 里的
   `NotificationCenter` 引用；`app/settings.py` 的整个 `notification` 组
   （`enabled` / `server_chan` / `bark` / `telegram`）——`SECRET_PATHS` 现在只剩 `llm.api_key`。
-- 删除范围（CLI 与 Worker）：`cli_copy/utils/notification.py`（ServerChan / Bark / Telegram
-  推送）、`cli_copy/core/config.py` 的 `notification` 组、`worker/runner.py`、
+- 删除范围（CLI 与 Worker）：`courseark/utils/notification.py`（ServerChan / Bark / Telegram
+  推送）、`courseark/config.py` 的 `notification` 组、`worker/runner.py`、
   `worker/sync_runner.py`、`worker/session_runner.py`、`worker/catalog_runner.py` 里注入给 CLI
   的 `"notification": {"enabled": False}`。
 - 删除范围（前端）：`NoticeBar.vue`（顶栏铃铛与站内通知栏）、`ProblemsView.vue`（问题中心页）、
@@ -1369,8 +1382,8 @@ v2.3.0 已删除通知功能，本轮清掉最后几处遗留：
 | `app/presentation.py` | 全文重写：`LOG_CATEGORIES` / `EVENT_CATEGORIES` / `HIDDEN_EVENTS` / `_categorize()`，`describe()` 改为纯叙事驱动 |
 | `app/settings.py` | 删 `notification` 组与对应 `_SOURCE_MAPPING`；`SECRET_PATHS` 只剩 `llm.api_key` |
 | `app/task_manager.py`、`app/sync_service.py` | 去掉 `NotificationCenter` 引用，失败只写事件 |
-| `cli_copy/utils/notification.py` | **删除**（外部推送整体移除） |
-| `cli_copy/core/config.py` | 删 `notification` 配置组 |
+| `courseark/utils/notification.py` | **删除**（外部推送整体移除） |
+| `courseark/config.py` | 删 `notification` 配置组 |
 | `worker/runner.py`、`worker/sync_runner.py`、`worker/session_runner.py`、`worker/catalog_runner.py` | 删注入的 `"notification": {"enabled": False}` |
 | `frontend/src/components/NoticeBar.vue`、`ProblemsView.vue` | **删除** |
 | `frontend/src/App.vue` | 导航 7→6 项并按三组分区；侧栏引擎心跳；顶栏 `.top-stats` 统一口径；删 `.eyebrow`；6 条页副标题按单一职责重写 |
@@ -1464,7 +1477,7 @@ work.units: { "exam:11021171": { status: "succeeded" } }
 
 #### 根因
 
-`cli_copy/functions/exam_room_url.py` 的「已交卷」分支：打开答题页时若平台已经显示交卷成功
+`courseark/execution/exam_page.py` 的「已交卷」分支：打开答题页时若平台已经显示交卷成功
 （上一次运行已交、或用户自己在浏览器里交了），程序会**直接判定完成并返回**——
 这是对的（不该重复交卷），但它只 emit 了一句「该场考试已交卷完成」+ `status=succeeded`，
 既没有逐题明细，也没有说明「为什么没有明细」，于是用户看到的就是一个空洞的「已完成」。
@@ -1541,8 +1554,8 @@ GET /api/completed?feature=&account_id=&q=&since=&until=&limit=30&offset=0
 
 | 文件 | 改动 |
 |---|---|
-| `cli_copy/functions/exam_room_url.py` | 已交卷分支补充 `already_done`/`detail` 与考试统计说明 |
-| `cli_copy/core/exam_answer_page.py` | `parse_answer_page` 尽力提取试卷标题（`.exam-title`/`h1`/`<title>`） |
+| `courseark/execution/exam_page.py` | 已交卷分支补充 `already_done`/`detail` 与考试统计说明 |
+| `courseark/content/exam_answer_page.py` | `parse_answer_page` 尽力提取试卷标题（`.exam-title`/`h1`/`<title>`） |
 | `app/main.py` | `GET /api/completed`、`_completed_view`、`_answers_note`、`answers_note` 字段 |
 | `app/settings.py` | `ui` 分组（`dismissed_resume_tasks`、`completed_page_size`）与归一 |
 | `app/presentation.py` | 「此前已完成」叙述与原因详情 |
@@ -1568,7 +1581,7 @@ GET /api/completed?feature=&account_id=&q=&since=&until=&limit=30&offset=0
 
 | 项目 | 结果 |
 |---|---|
-| `python -m pytest tests cli_copy/tests -q` | 453 passed（含独立审计 22 例；功能新增 28 例：completed 契约 21 + 交卷页标题 4 + 考试链路 3） |
+| `python -m pytest tests -q` | 453 passed（含独立审计 22 例；功能新增 28 例：completed 契约 21 + 交卷页标题 4 + 考试链路 3） |
 | `python tools/smoke_test.py --mock` | 56 通过 / 0 失败 |
 | `npm --prefix frontend test`（vitest） | 6 个文件 / 29 例通过（含「不再提醒」过滤 4 例） |
 | `npm --prefix frontend run build` | `vue-tsc --noEmit` + vite 构建通过 |
@@ -1612,7 +1625,7 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 ### 二、实现
 
-#### 1. 新增纯解析模块 `cli_copy/core/exam_answer_page.py`
+#### 1. 新增纯解析模块 `courseark/content/exam_answer_page.py`
 
 无网络请求、可单测，负责把答题页 HTML 转成结构化数据，并构造提交报文：
 
@@ -1634,9 +1647,9 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 - `normalize_answer(type_code, answer)`：单选/多选规范化字母、判断题映射 true/false、
   其它题型清理「答案：」前缀。
 
-#### 2. 新增执行器 `cli_copy/functions/exam_room_url.py`
+#### 2. 新增执行器 `courseark/execution/exam_page.py`
 
-`ExamRoomByUrl(user, course, log, ui)` 复用 `DealExam` 的 LLM、答题缓存与逐题上报：
+`ExamRoomByUrl(user, course, log, ui)` 复用 `WorkService` 的 LLM、答题缓存与逐题上报：
 
 - 校验粘贴地址的 `courseId` 与任务课程一致，不一致直接给出可读错误；
 - 逐题：AI 作答 → `tempSave=true` 保存 → 用响应前进到下一题；
@@ -1665,8 +1678,8 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 | 文件 | 改动 |
 |---|---|
-| `cli_copy/core/exam_answer_page.py` | 新增：答题页解析、提交报文与下一题地址构造 |
-| `cli_copy/functions/exam_room_url.py` | 新增：URL 直连逐题作答与交卷 |
+| `courseark/content/exam_answer_page.py` | 新增：答题页解析、提交报文与下一题地址构造 |
+| `courseark/execution/exam_page.py` | 新增：URL 直连逐题作答与交卷 |
 | `worker/runner.py` | `exam` 任务分发到 URL 执行器 |
 | `app/task_model.py` | `ExamParams.url`、URL 校验、exam 参数快照 |
 | `frontend/src/components/NewTask.vue` | 考试答题页地址输入框与校验 |
@@ -1685,7 +1698,7 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 | 项目 | 结果 |
 |---|---|
-| `python -m pytest tests cli_copy/tests -q` | 406 passed |
+| `python -m pytest tests -q` | 406 passed |
 | `python tools/smoke_test.py --mock` | 56 通过 / 0 失败 |
 | `python tools/vue_check.py` | 48/48 通过（含考试地址输入与提交参数） |
 | `python tools/ui_check.py` | 47/47 通过（浏览器错误 0） |
@@ -1763,7 +1776,7 @@ v2.2.2 改用「用户验证、程序作答」的分工：
   - `Course.exam_notes_url()` / `Course.parse_exam_notes()`：先读考试说明页，取真实入口
     （`#startBtn[data]`、`enc=?` 占位）与风控开关；`Course.exam_start_url()` 改为 `tId=<考试ID>`、
     `newMooc=true`、`/exam-ans` 主机，重考才用旧 `/exam` 路径；
-  - `DealExamRoom.answer_exam()`：`needCode` → 明确提示需要考试码；`captchaCheck`/`examCheck`
+  - `ExamTasks.answer_exam()`：`needCode` → 明确提示需要考试码；`captchaCheck`/`examCheck`
     → 先调用只读的 `examcheck` 查询验证状态：已通过则用返回的 `enc` 补齐入口地址继续；
     仍未通过则明确提示需要平台安全验证，并在**启动考试之前**中止（不开始计时、不提交答案）；
   - 手动验证后的复跑：在浏览器里完成验证后重新执行同一考试任务，`examcheck` 若返回
@@ -1779,9 +1792,9 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 | 文件 | 改动 |
 |---|---|
-| `cli_copy/models/course.py` | 任务点进度解析、考试说明页解析、进入考试 URL 修正 |
-| `cli_copy/functions/course_execution.py` | 0 任务点时的显式失败/成功语义 |
-| `cli_copy/functions/deal_exam_room.py` | 考试入口改用说明页，命中风控时安全中止 |
+| `courseark/platform/course.py` | 任务点进度解析、考试说明页解析、进入考试 URL 修正 |
+| `courseark/execution/course.py` | 0 任务点时的显式失败/成功语义 |
+| `courseark/execution/exams.py` | 考试入口改用说明页，命中风控时安全中止 |
 | `worker/sync_runner.py` | 逐课任务点进度、`sync_progress`、错误容忍 |
 | `app/settings.py` | `scheduler.sync_on_start` |
 | `app/main.py` | 启动自动同步、`POST /api/tasks/{id}/resume`、`unfinished_units` |
@@ -1800,7 +1813,7 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 | 项目 | 结果 |
 |---|---|
-| `python -m pytest tests cli_copy/tests -q` | 362 passed |
+| `python -m pytest tests -q` | 362 passed |
 | `python tools/smoke_test.py --mock` | 56 通过 / 0 失败 |
 | 真实账号只读同步（23 门课） | 9 门读到任务点进度，如 `109/125`、`27/27`、`148/149`、`248/248`；无 course_errors |
 | 真实账号只读考试核对 | 入口页 `examCheck=1`、`captchaCheck=1`，程序按设计安全中止并给出提示 |
@@ -1822,7 +1835,7 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 ### 一、AI 做题正确率：提示词 v2
 
-改动集中在 `cli_copy/utils/llm_client.py`：
+改动集中在 `courseark/answers/llm_client.py`：
 
 - **上下文注入**：请求里带上「课程：<课程名>」与「作答内容：独立作业/考试《<标题>》」，
   并要求模型「结合该课程的知识范围作答」。此前 prompt 里只有题干，模型不知道这是哪门课。
@@ -1861,7 +1874,7 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 **已知限制（重要）**：PC 端考试的交卷端点没有公开可靠证据，且多数 PC 考试是「一页一题」，
 本版本会识别出来并**安全中止**（不提交半份答案）；已验证的手机端协议
 （`reVersionSubmitTestNew` + 签名参数）只做了调研记录，见
-[`docs/research-exam.md`](research-exam.md)，尚未实现。因此在浏览器里只能一页一题作答的考试，
+[`docs/research-exam.md`](https://github.com/Xinghe-0203/CourseArk/blob/v3.0.1/docs/research-exam.md)，尚未实现。因此在浏览器里只能一页一题作答的考试，
 本版本会提示你在网页端手动完成。
 
 > **后续版本已解决（v2.2.2）**：上面这条限制不再成立。v2.2.2 新增「粘贴考试答题页地址」直连：
@@ -1893,12 +1906,12 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 后端与答题链路：
 
-- 新增 `cli_copy/core/exam_form.py`、`cli_copy/functions/deal_exam_room.py`、`worker/catalog_runner.py`；
-- `cli_copy/models/course.py`（`get_exam_list` / `exam_start_url`）、
-  `cli_copy/utils/llm_client.py`（提示词 v2 / context / strict / `_clean_value`）、
-  `cli_copy/functions/deal_exam.py`（上下文注入 + 严格重试）、
-  `cli_copy/functions/deal_homework.py`（selection 过滤）、`worker/runner.py`（exam 分发）；
-- 新增 `tests/test_exam_form.py`；扩充 `cli_copy/tests/test_core_behaviors.py`、`tests/test_worker_features.py`；
+- 新增 `courseark/content/exam_form.py`、`courseark/execution/exams.py`、`worker/catalog_runner.py`；
+- `courseark/platform/course.py`（`get_exam_list` / `exam_start_url`）、
+  `courseark/answers/llm_client.py`（提示词 v2 / context / strict / `_clean_value`）、
+  `courseark/execution/work.py`（上下文注入 + 严格重试）、
+  `courseark/execution/homework.py`（selection 过滤）、`worker/runner.py`（exam 分发）；
+- 新增 `tests/test_exam_form.py`；扩充 `tests/engine/test_core_behaviors.py`、`tests/test_worker_features.py`；
 - `tools/check_work_page.py` 支持 `--kind exam`（默认只读列出考试，不发起「开始考试」）。
 
 服务端：`app/task_model.py`、`app/database.py`、`app/catalog_service.py`（新）、
@@ -1911,7 +1924,7 @@ v2.2.2 改用「用户验证、程序作答」的分工：
 
 | 项目 | 结果 |
 | --- | --- |
-| `python -m pytest tests cli_copy/tests -q` | **324 passed** |
+| `python -m pytest tests -q` | **324 passed** |
 | `npm --prefix frontend test` | **18 passed**（7 文件） |
 | `npm --prefix frontend run build` | 成功（`index-CWgiPDO_.js` 174.6kB / `index-BtSmST93.css` 46.7kB） |
 | `python tools/smoke_test.py --mock` | **56 通过 / 0 失败** |
@@ -1962,7 +1975,7 @@ LLM=0 | 随机=1 | 提交成功=0 | 失败=2」。日志显示两道题的 LLM �
 
 ### 2. 改动
 
-#### 2.1 新增 `cli_copy/core/work_form.py`
+#### 2.1 新增 `courseark/content/work_form.py`
 
 作业页面解析与提交报文构造集中到一处，`deal_exam` 不再手工拼表单：
 
@@ -1979,11 +1992,11 @@ LLM=0 | 随机=1 | 提交成功=0 | 失败=2」。日志显示两道题的 LLM �
 
 > 提交参数细节：`token` 来自 `enc_work`，与 `standardEnc`、列表页 `enc` 三者不同，不可互替；
 > `totalQuestionNum` 是平台下发的 32 位十六进制令牌，**不是题目数量**；
-> 字体解密覆盖 `font-cxsecret` 加密文字（`cli_copy/core/font_decoder.py`），
-> 用「字形特征哈希 → 汉字」离线反查（参考数据 `cli_copy/resource/font_ref_cx.bin`），
+> 字体解密覆盖 `font-cxsecret` 加密文字（`courseark/content/font_decoder.py`），
+> 用「字形特征哈希 → 汉字」离线反查（参考数据 `courseark/resources/font_ref_cx.bin`），
 > 未解码时不下发乱码，直接标记 `unreadable`。
 
-#### 2.2 `cli_copy/functions/deal_exam.py`
+#### 2.2 `courseark/execution/work.py`
 
 - 解析：优先新解析器，旧 `TiMu`/正则路径仅作兜底；`_extract_independent_page` 与 API 兜底路径统一返回
   `(题目, 隐藏字段, 表单)` 三元组。
@@ -1995,7 +2008,7 @@ LLM=0 | 随机=1 | 提交成功=0 | 失败=2」。日志显示两道题的 LLM �
 
 #### 2.3 删除在线题库
 
-- 删除 `cli_copy/utils/tiku_provider.py`；`core/config.py` 引入 `REMOVED_KEYS`，读写两侧丢弃 `tiku` 组与
+- 删除 `courseark/utils/tiku_provider.py`；`core/config.py` 引入 `REMOVED_KEYS`，读写两侧丢弃 `tiku` 组与
   `answer.fallback_to_tiku`；`answer.mode` 只允许 `ai` / `manual`。
 - `app/settings.py`（掩码、默认值、导入映射）、`app/task_model.py`、`app/task_manager.py` 同步删除；
   旧配置/旧预设里的相关字段在读取时忽略、写回时不带（不会报错）。
@@ -2029,7 +2042,7 @@ LLM=0 | 随机=1 | 提交成功=0 | 失败=2」。日志显示两道题的 LLM �
 | 项目 | 结果 |
 | --- | --- |
 | `python -m pytest tests -q` | 271 passed |
-| `python -m pytest cli_copy/tests -q` | 24 passed |
+| `python -m pytest tests/engine -q` | 24 passed |
 | `python tools/smoke_test.py --mock` | 56 项通过 |
 | `npm --prefix frontend test` | 8 passed |
 | `npm --prefix frontend run build` | 成功，产物已更新 `webui_static/vue` |
@@ -2041,7 +2054,7 @@ LLM=0 | 随机=1 | 提交成功=0 | 失败=2」。日志显示两道题的 LLM �
 | 真实账号只读核对（`tools/check_work_page.py`） | 「第4章组件」解析出 10 题（5 单选 + 5 简答）、题干与选项正确、表单 action 带 `token`/`totalQuestionNum`、35 个提交字段、`work/validate` 返回可提交 |
 
 新增/更新的单测：`tests/test_work_form.py`（12 例：两代页面结构、整页外壳不误判、表单解析、
-URL 版本参数、填空拆分、报文构造、旧版兜底）、`cli_copy/tests/test_core_behaviors.py`
+URL 版本参数、填空拆分、报文构造、旧版兜底）、`tests/engine/test_core_behaviors.py`
 （提交回放页面表单 / 无表单时回退旧端点）、`tests/test_ai_only_backend.py`（AI-only 后端行为）。
 
 ### 5. 尚未验证与已知风险（v2.1）
@@ -2051,11 +2064,11 @@ URL 版本参数、填空拆分、报文构造、旧版兜底）、`cli_copy/tes
 - **验证码**：`work/validate` 返回「需要验证码」时会中止并提示，目前不自动识别验证码。
 - **页面变体**：已覆盖现行内嵌题目页与导出页两代结构；其它课程若出现第三种结构，先跑自检脚本再补选择器。
 - **简答题**：现行页面把部分判断题以「简答题（answertype=4）」形式下发，AI 返回的「正确/错误」会按文本写入，
-  答案质量依赖模型；如需更严格，可在此处加题型启发式（见 [`docs/research-github.md`](research-github.md)）。
+  答案质量依赖模型；如需更严格，可在此处加题型启发式（见 [`docs/research-github.md`](https://github.com/Xinghe-0203/CourseArk/blob/v3.0.1/docs/research-github.md)）。
 
 ### 6. 下一版候选（来自 GitHub 调研）
 
-[`docs/research-github.md`](research-github.md) 汇总了同类项目的做法与 14 项功能候选。与本项目方向最贴近的顺序建议：
+[`docs/research-github.md`](https://github.com/Xinghe-0203/CourseArk/blob/v3.0.1/docs/research-github.md) 汇总了同类项目的做法与 14 项功能候选。与本项目方向最贴近的顺序建议：
 
 1. 失败题汇总与「异常率阈值中止」（参考 uh 的 `cover_rate`），避免大面积随机作答；
 2. 任务断点续跑（保存已完成题目索引，重跑只补未完成部分）；

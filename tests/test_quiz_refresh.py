@@ -5,11 +5,12 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from core import runtime
-from core.exceptions import AntispiderException, LoginException, QuizStopped, RequestException
-from core.request_client import RequestClient, single_attempt_reads
-from functions import course_execution, deal_course, deal_exam, deal_video, quiz_read
-from functions.deal_exam import DealExam
+from courseark import runtime
+from courseark.errors import AntispiderException, LoginException, QuizStopped, RequestException
+from courseark.platform import works
+from courseark.platform.http import RequestClient, single_attempt_reads
+from courseark.execution import course as course_flow, chapters, work as work_service, video as video_batch, quizzes
+from courseark.execution.work import WorkService
 
 
 def quiz(n, **extra):
@@ -42,14 +43,14 @@ def flow(monkeypatch):
     exam = Mock()
     exam.read_work.return_value = {"questions": ["test"]}
     exam.answer_prepared.return_value = {"questions": 1, "submit_ok": 1}
-    monkeypatch.setattr(deal_exam, "DealExam", Mock(return_value=exam))
-    monkeypatch.setattr(course_execution, "Video", Mock())
+    monkeypatch.setattr(work_service, "WorkService", Mock(return_value=exam))
+    monkeypatch.setattr(course_flow, "Video", Mock())
     video = Mock(return_value={"success": 1, "failed": 0})
-    monkeypatch.setattr(deal_video, "DealVideo", Mock(return_value=SimpleNamespace(batch_run_videos=video)))
+    monkeypatch.setattr(video_batch, "VideoBatch", Mock(return_value=SimpleNamespace(batch_run_videos=video)))
     work = Mock()
     work.return_value.do_finish.return_value = True
-    monkeypatch.setattr(course_execution, "Work", work)
-    execution = course_execution.CourseExecution(handler)
+    monkeypatch.setattr(course_flow, "Work", work)
+    execution = course_flow.CourseExecution(handler)
     execution.discover = Mock()
     execution.jobs = [dict(planned(), id="video", kind="video"), planned(1), planned(2)]
     return SimpleNamespace(run=execution.run, execution=execution, handler=handler, exam=exam,
@@ -105,20 +106,21 @@ def test_same_course_in_other_class_is_not_a_match(flow):
 
 def test_19_quizzes_denied_wait_once_no_detail_page_or_submission(flow, monkeypatch):
     flow.execution.jobs = [planned(i) for i in range(1, 20)]
-    exam = DealExam.__new__(DealExam)
+    exam = WorkService.__new__(WorkService)
     exam.log, exam.headers, exam.cpi, exam.class_id, exam.course_id = Mock(), {}, "p", "k", "c"
+    exam.font_decoder = Mock()
     flow.exam.read_work.side_effect = exam.read_work
     client = SimpleNamespace(needs_manual_verification=False, antispider_until=1128)
-    monkeypatch.setattr(quiz_read, "get_client", lambda: client)
-    monkeypatch.setattr(quiz_read, "time", SimpleNamespace(time=lambda: 1000, localtime=lambda t: t,
+    monkeypatch.setattr(quizzes, "get_client", lambda: client)
+    monkeypatch.setattr(quizzes, "time", SimpleNamespace(time=lambda: 1000, localtime=lambda t: t,
                                                           strftime=lambda fmt, t: "12:02:08"))
     get = Mock(side_effect=AntispiderException("private-url", "状态码403，被拒绝访问"))
-    monkeypatch.setattr(deal_exam, "doGet", get)
+    monkeypatch.setattr(works, "doGet", get)
     with pytest.raises(QuizStopped, match="读取测验题目失败.*HTTP 403") as caught:
         flow.run()
     assert flow.waits == [128]
     assert get.call_count == 2
-    assert all(c.kwargs["url"].startswith(deal_exam.WORK_API_URL) for c in get.call_args_list)
+    assert all(c.kwargs["url"].startswith(works.WORK_API_URL) for c in get.call_args_list)
     assert flow.refresh.call_count == 1
     assert caught.value.info["retried"] and caught.value.info["remaining"] == 18
     assert "private-url" not in str(caught.value)
@@ -129,8 +131,8 @@ def test_19_quizzes_denied_wait_once_no_detail_page_or_submission(flow, monkeypa
 
 
 def test_second_403_after_recovery_does_not_restart_cooldown_loop(flow, monkeypatch):
-    client = SimpleNamespace(needs_manual_verification=False, antispider_until=quiz_read.time.time() + 120)
-    monkeypatch.setattr(quiz_read, "get_client", lambda: client)
+    client = SimpleNamespace(needs_manual_verification=False, antispider_until=quizzes.time.time() + 120)
+    monkeypatch.setattr(quizzes, "get_client", lambda: client)
     denied = AntispiderException(detail="状态码403，被拒绝访问")
     flow.exam.read_work.side_effect = [denied, {"questions": ["test"]}, denied]
     with pytest.raises(QuizStopped, match="测验2") as stopped:
@@ -143,8 +145,8 @@ def test_second_403_after_recovery_does_not_restart_cooldown_loop(flow, monkeypa
 
 def test_strict_chapter_read_propagates_error_without_nested_retries(flow, monkeypatch):
     get = Mock(side_effect=['<input id="cardcount" value="1">', requests.ReadTimeout()])
-    monkeypatch.setattr(deal_course, "doGet", get)
-    handler = deal_course.DealCourse.__new__(deal_course.DealCourse)
+    monkeypatch.setattr(chapters, "doGet", get)
+    handler = chapters.CourseTasks.__new__(chapters.CourseTasks)
     handler.course_id, handler.class_id, handler.cpi, handler.user = "c", "k", "p", flow.handler.user
     handler._safe_doGet = Mock(side_effect=AssertionError("unexpected nested retry"))
     with pytest.raises(requests.ReadTimeout):
@@ -163,7 +165,7 @@ def test_verification_page_is_recognized_before_parsing(monkeypatch, status, bod
     rsp = SimpleNamespace(status_code=status, text=body, url=url)
     with pytest.raises(expected) as caught, single_attempt_reads():
         client._handle_response(rsp, "https://example.invalid", False)
-    reason, delay = quiz_read.read_failure(caught.value)
+    reason, delay = quizzes.read_failure(caught.value)
     assert "验证" in reason and delay is None
 
 
@@ -214,13 +216,13 @@ def test_unconfirmed_submission_never_replays_the_quiz(flow):
     assert "答案已提交" in flow.events[-1][1]
 
 
-@pytest.mark.parametrize("error", [requests.ReadTimeout(), RequestException(
+@pytest.mark.parametrize("error", [requests.ReadTimeout(), requests.ConnectTimeout(), RequestException(
     SimpleNamespace(status_code=404, history=[302]), 1)])
 def test_uncertain_post_outcome_never_resubmits(monkeypatch, error):
     post = Mock(side_effect=error)
-    monkeypatch.setattr(deal_exam, "doPost", post)
+    monkeypatch.setattr(work_service, "doPost", post)
     with pytest.raises(type(error)):
-        DealExam.__new__(DealExam)._post_submission("url", {}, {})
+        WorkService.__new__(WorkService)._post_submission("https://mooc1.chaoxing.com/work", {}, {})
     assert post.call_count == 1
 
 

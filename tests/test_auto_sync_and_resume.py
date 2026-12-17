@@ -84,10 +84,12 @@ def test_auto_sync_accounts_only_logged_in_and_idle(sandbox, monkeypatch):
     accounts.create_account("13800000102", "pwd123", label="未登录")
     busy = accounts.create_account("13800000103", "pwd123", label="同步中")
     accounts.mark_login(busy["id"], True)
+    disabled = accounts.create_account("13800000105", "pwd123", enabled=False)
+    accounts.mark_login(disabled["id"], True)
 
     calls = []
 
-    def fake_sync(db, hub, account_id, blocking=False):
+    def fake_sync(db, hub, account_id, blocking=False, *, cancel=None):
         calls.append((account_id, blocking))
         return {"started": True, "reason": ""}
 
@@ -104,7 +106,7 @@ def test_auto_sync_failure_only_records_event(sandbox, monkeypatch):
     account = accounts.create_account("13800000104", "pwd123", label="失败账号")
     accounts.mark_login(account["id"], True)
 
-    def boom(db, hub, account_id, blocking=False):
+    def boom(db, hub, account_id, blocking=False, *, cancel=None):
         raise RuntimeError("无法启动课程同步进程")
 
     monkeypatch.setattr(sync_service, "sync_account", boom)
@@ -123,9 +125,9 @@ def test_lifespan_starts_auto_sync(sandbox, monkeypatch):
     from fastapi.testclient import TestClient
 
     calls = []
-    monkeypatch.setattr(main, "_start_auto_sync", lambda: calls.append(True))
+    monkeypatch.setattr(main, "_start_auto_sync", lambda cancel: calls.append(True))
 
-    with TestClient(main.create_app()):
+    with TestClient(main.create_app(), base_url="http://127.0.0.1:8848"):
         pass
     assert calls == [True]
 
@@ -234,3 +236,66 @@ def test_unfinished_units_zero_after_plan_sealed(app_client):
                  payload={"units": [], "sealed": True})
     db.set_task_status(task_id, "interrupted", finished=True)
     assert app_client.get(f"/api/tasks/{task_id}").json()["unfinished_units"] == 0
+
+
+def test_auto_sync_stops_before_next_account_on_shutdown(sandbox, monkeypatch):
+    import threading
+
+    cancel = threading.Event()
+    calls = []
+    for number in range(3):
+        profile = accounts.create_account(f"1380000011{number}", "pwd123")
+        accounts.mark_login(profile["id"], True)
+
+    def sync(db, hub, account_id, blocking=False, *, cancel):
+        calls.append(account_id)
+        cancel.set()
+        raise RuntimeError("同步已取消")
+
+    monkeypatch.setattr(sync_service, "sync_account", sync)
+    main._auto_sync_accounts(cancel)
+    assert len(calls) == 1
+    assert not main.db.recent_events()
+
+
+def test_shutdown_does_not_revive_sync_or_save_buffered_result(sandbox, monkeypatch):
+    import json
+
+    account = accounts.create_account("13800000140", "pwd123")
+    key = account["id"]
+
+    def lines(process):
+        sync_service.shutdown()
+        yield json.dumps({"event": "sync_progress", "message": "late"})
+        yield json.dumps({"event": "sync_result", "payload": {"courses": [{"course_id": "late"}]}})
+
+    monkeypatch.setattr(sync_service, "spawn", lambda *args: object())
+    monkeypatch.setattr(sync_service, "_stop_process", lambda *args: None)
+    monkeypatch.setattr(sync_service, "iter_lines", lines)
+    monkeypatch.setattr(sync_service, "wait_exit", lambda *args: 0)
+    sync_service.sync_account(main.db, main.hub, key, blocking=True)
+    assert not sync_service.is_syncing(key)
+    assert not main.db.list_courses(key)
+    assert not main.db.recent_events()
+
+
+def test_lifespan_restores_resources_and_only_imports_explicit_sources(sandbox, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    calls = []
+    monkeypatch.delenv("AUTOCXWEBUI_SOURCE_CLI_DIR", raising=False)
+    monkeypatch.setattr(main.question_bank_manager, "import_from_source_once", lambda: calls.append("bank"))
+    monkeypatch.setattr(settings, "import_from_source_config",
+                        lambda only_empty: calls.append("settings") or {})
+    app = main.create_app()
+    with TestClient(app, base_url="http://127.0.0.1:8848") as client:
+        assert client.get("/api/accounts").status_code == 200
+        previous = main.sessions._get()
+        previous.status("test")
+    assert previous._store is None
+    assert calls == []
+    monkeypatch.setenv("AUTOCXWEBUI_SOURCE_CLI_DIR", str(sandbox))
+    with TestClient(app, base_url="http://127.0.0.1:8848") as client:
+        assert client.get("/api/accounts").status_code == 200
+        assert main.sessions._get() is not previous
+    assert calls == ["bank", "settings"]

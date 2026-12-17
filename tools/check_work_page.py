@@ -25,20 +25,18 @@ import argparse
 import json
 import os
 import sys
-import tempfile
 
 WEBUI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLI_COPY = os.path.join(WEBUI_ROOT, "cli_copy")
-for path in (WEBUI_ROOT, CLI_COPY):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+if WEBUI_ROOT not in sys.path:
+    sys.path.insert(0, WEBUI_ROOT)
 
 from loguru import logger  # noqa: E402
 
-from core import exam_answer_page, exam_form, work_form  # noqa: E402
-from core.config import Config  # noqa: E402
-from functions.deal_exam import DealExam  # noqa: E402
-from models.user import User  # noqa: E402
+from courseark.content import exam_answer_page, exam_form, work_form  # noqa: E402
+from courseark.config import job_options
+from courseark.context import execution_scope  # noqa: E402
+from courseark.execution.work import WorkService  # noqa: E402
+from courseark.platform.user import User  # noqa: E402
 
 
 def quiet_logging():
@@ -79,32 +77,6 @@ def load_accounts(data_dir):
     return [item for item in (items or []) if item.get("username")]
 
 
-def load_defaults(data_dir):
-    for name in ("settings.backup.json", "settings.json"):
-        path = os.path.join(data_dir, name)
-        if os.path.isfile(path):
-            with open(path, encoding="utf-8") as fh:
-                return (json.load(fh) or {}).get("defaults", {})
-    return {}
-
-
-def build_config(data_dir, account, defaults):
-    llm = dict(defaults.get("llm") or {})
-    llm["api_key"] = ""  # 自检不使用 AI，也不打印密钥
-    tmp_dir = tempfile.mkdtemp(prefix="check-work-")
-    Config.set_defaults({
-        "answer": {"mode": "manual", "no_answer_action": "skip",
-                   "submit_delay": 0, "auto_submit": False},
-        "llm": llm,
-        "question_bank": {"enabled": False,
-                          "db_path": os.path.join(tmp_dir, "qb.db"),
-                          "auto_save": False},
-        "advanced": {"request_delay": 0, "request_delay_jitter": 0, "max_retries": 1,
-                     "retry_delay": 0, "learn_count_dwell": 0, "rotate_ua": False},
-    })
-    return account
-
-
 def print_courses(courses):
     for course in courses:
         print(f"  {course.course_id:<12} class={getattr(course, 'class_id', '') or '-':<10} "
@@ -122,7 +94,7 @@ def pick_course(courses, args):
 
 def show_work(exam, work):
     print(f"\n=== {work.get('title')} workId={work.get('work_id')} ===")
-    result = exam._fetch_independent_work_page(
+    result = exam.pages.independent(
         work.get("url") or "", str(work.get("work_id")), work.get("answer_id", ""))
     if not result:
         print("!! 未取到题目：页面结构可能又变了，请反馈该作业页面")
@@ -195,7 +167,7 @@ def show_exam(course, item, fetch_start=False):
     # 考试说明页（封面）：安全校验在这里，读它是只读行为
     notes_url = course.exam_notes_url(course_id, class_id, cpi, exam_id)
     print(f"考试入口页: {notes_url}")
-    from core.request_client import get as http_get
+    from courseark.platform.http import get as http_get
 
     notes = {}
     try:
@@ -261,7 +233,7 @@ def show_answer_page(url):
     print(f"\n=== 考试答题页检查 ===")
     print(f"courseId={entry['course_id']} classId={entry['class_id']} "
           f"examId={entry['exam_id']} relationId={entry['relation_id']}")
-    from core.request_client import get as http_get
+    from courseark.platform.http import get as http_get
 
     try:
         html = http_get(entry["url"], headers={"Referer": "https://mooc1.chaoxing.com/exam/test"})
@@ -323,7 +295,12 @@ def main(argv=None):
         if not matched:
             raise SystemExit(f"找不到账号 {args.account}")
         account = matched[0]
-    build_config(data_dir, account, load_defaults(data_dir))
+    os.environ["AUTOCXWEBUI_DATA_DIR"] = data_dir
+    with execution_scope(job_options({}, "catalog")):
+        return inspect_course(account, args)
+
+
+def inspect_course(account, args):
 
     print(f"登录账号: {account.get('label') or account.get('username')}")
     user = User(account.get("username", ""), account.get("password", ""))
@@ -366,7 +343,7 @@ def main(argv=None):
         print("没有待处理作业，无需检查。")
         return 0
 
-    exam = DealExam(user, course, _Log())
+    exam = WorkService(user, course, _Log())
     ok = True
     for work in pending[:max(1, args.limit)]:
         ok = show_work(exam, work) and ok

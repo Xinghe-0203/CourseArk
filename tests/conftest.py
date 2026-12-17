@@ -3,53 +3,40 @@
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 
 import pytest
 
-WEBUI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if WEBUI_ROOT not in sys.path:
-    sys.path.insert(0, WEBUI_ROOT)
-CLI_COPY = os.path.join(WEBUI_ROOT, "cli_copy")
-if CLI_COPY not in sys.path:
-    sys.path.insert(0, CLI_COPY)
-
-# app/ 会拉起的四类子进程脚本：它们都会带着账号密码去连接学习通
-_WORKER_SCRIPTS = {"runner.py", "sync_runner.py", "session_runner.py", "catalog_runner.py"}
+# 避免测试中的调度线程接触真实平台。独立的协议测试只用模拟数据和离线入口。
 _REAL_POPEN = subprocess.Popen
 
 
 def _guard_worker_popen(args, *more_args, **kwargs):
-    """sandbox 夹具内的 subprocess.Popen：只拦截 Worker 启动，其它子进程照常放行。
-
-    args 就是命令本身（列表或字符串）：Popen([python, 脚本, 参数...]) 的第一个位置参数。
-    """
-    command = args if args is not None else kwargs.get("args")
-    if isinstance(command, (list, tuple)) and len(command) > 1:
-        script = str(command[1]).replace("\\", "/").lower()
-        if "/worker/" in script and script.rsplit("/", 1)[-1] in _WORKER_SCRIPTS:
+    if isinstance(args, (list, tuple)):
+        command = [str(arg).replace("\\", "/").lower() for arg in args]
+        if (any(arg.endswith("worker/__main__.py") for arg in command)
+                or any(pair == ("-m", "worker") for pair in zip(command, command[1:]))):
             raise RuntimeError("测试环境禁止启动会联网的 Worker 子进程（请 mock subprocess.Popen）")
     return _REAL_POPEN(args, *more_args, **kwargs)
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _isolate_cli_data_dir():
-    """会话级兜底：测试与它们派生的子进程都不得把运行期文件写进 cli_copy。
+def pytest_configure(config):
+    """在收集测试、导入 app.paths 之前强制隔离数据目录，退出时还原外部配置。"""
+    isolated = tempfile.TemporaryDirectory(prefix="courseark-session-", ignore_cleanup_errors=True)
+    overrides = pytest.MonkeyPatch()
+    overrides.setenv("AUTOCXWEBUI_DATA_DIR", isolated.name)
+    overrides.setenv("AUTOCXWEBUI_DISABLE_AUTO_SYNC", "1")
+    overrides.delenv("AUTOCXWEBUI_SOURCE_CLI_DIR", raising=False)
+    config.add_cleanup(isolated.cleanup)
+    config.add_cleanup(overrides.undo)
 
-    cli_copy 副本目录约定只读；未设置 AUTOCXWEBUI_DATA_DIR 时其默认数据目录就是
-    副本目录本身，一旦有测试（或子进程）走到默认路径就会留下 config.yml。
-    """
-    default_dir = tempfile.mkdtemp(prefix="autocxwebui-session-")
-    previous = os.environ.get("AUTOCXWEBUI_DATA_DIR")
-    if not previous:
-        os.environ["AUTOCXWEBUI_DATA_DIR"] = default_dir
-    try:
-        yield default_dir
-    finally:
-        if not previous:
-            os.environ.pop("AUTOCXWEBUI_DATA_DIR", None)
-        shutil.rmtree(default_dir, ignore_errors=True)
+
+@pytest.fixture(autouse=True)
+def execution_context():
+    from courseark.context import execution_scope
+
+    with execution_scope() as execution:
+        yield execution
 
 
 @pytest.fixture()
@@ -59,6 +46,7 @@ def sandbox(monkeypatch):
     # 测试期间禁止启动自动同步，避免派生真实同步子进程污染沙箱；需要验证同步逻辑的
     # 用例自行 delenv 后直接调用 app.main 的辅助函数。
     monkeypatch.setenv("AUTOCXWEBUI_DISABLE_AUTO_SYNC", "1")
+    monkeypatch.setenv("AUTOCXWEBUI_DATA_DIR", os.path.join(tmp, "data"))
     from app import paths
 
     for name, value in {
@@ -97,10 +85,6 @@ def sandbox(monkeypatch):
 
     from app import question_bank_manager as bank_module
     monkeypatch.setattr(bank_module, "paths", paths)
-
-    # 会话服务持有数据库连接，同样需要按测试隔离
-    from app import session_service as session_module
-    monkeypatch.setattr(session_module, "paths", paths)
 
     # main 的惰性资源必须整体重建：上轮实例可能绑定在已删除的临时数据库上。
     # 直接重新构造 _Lazy 而不是调 reset()，因为测试可能已把属性替换成真实实例。
@@ -152,7 +136,7 @@ def app_client(sandbox):
     main_module.db = db
     main_module.hub = hub
     main_module.manager = manager
-    client = TestClient(main_module.create_app())
+    client = TestClient(main_module.create_app(), base_url="http://127.0.0.1:8848")
     with client:
         yield client
     db.close()

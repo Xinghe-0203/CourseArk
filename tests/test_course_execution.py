@@ -6,8 +6,8 @@
 
 import pytest
 
-from core.exceptions import RequestException
-from functions.course_execution import CourseExecution
+from courseark.errors import RequestException
+from courseark.execution.course import CourseExecution
 
 
 class FakeLog:

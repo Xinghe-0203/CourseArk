@@ -17,6 +17,10 @@ import re
 import threading
 from urllib.parse import urlsplit
 
+from courseark import config
+
+from courseark.storage import write_json
+
 from . import paths
 from .store import SettingsStore
 
@@ -43,17 +47,8 @@ DEFAULT_SETTINGS = {
         "sync_on_start": True,
     },
     "defaults": {
-        "video": {
-            "mode": "hybrid",
-            "max_workers": 8,
-            "random_progress": True,
-        },
-        "answer": {
-            "mode": "ai",
-            "no_answer_action": "skip",
-            "submit_delay": 2,
-            "auto_submit": True,
-        },
+        "video": config.VIDEO.copy(),
+        "answer": config.ANSWER.copy(),
         "learn_count": {
             "times": 10,
             "dwell": 30,
@@ -67,27 +62,9 @@ DEFAULT_SETTINGS = {
         # 独立作业属于独立功能（independent_homework），需单独创建任务。
         "course_all": {},
     },
-    "llm": {
-        "base_url": "https://api.deepseek.com/v1",
-        "api_key": "",
-        "model": "deepseek-chat",
-        "temperature": 0.1,
-        "max_tokens": 4096,
-        "timeout": 180,
-    },
-    "question_bank": {
-        "enabled": True,
-        "auto_save": True,
-    },
-    "advanced": {
-        "request_delay": 1.0,
-        "request_delay_jitter": 0.5,
-        "max_retries": 3,
-        "retry_delay": 5,
-        "learn_count_dwell": 30,
-        "rotate_ua": True,
-        "log_level": "INFO",
-    },
+    "llm": config.LLM.copy(),
+    "question_bank": config.BANK.copy(),
+    "advanced": {**config.ADVANCED, "log_level": "INFO"},
     "storage": {
         "download_dir": "data/downloads",
         "log_retention_days": 7,
@@ -115,21 +92,12 @@ DISMISSED_TASKS_LIMIT = 100
 
 # 路径 → (类型, 下限, 上限)
 NUMBER_RULES = {
+    **config.NUMBER_RULES,
     "scheduler.max_active_workers": (int, 1, 20),
     "scheduler.stop_grace_seconds": (int, 3, 300),
     "server.port": (int, 1, 65535),
-    "defaults.video.max_workers": (int, 0, 200),
-    "defaults.answer.submit_delay": (float, 0, 600),
     "defaults.learn_count.times": (int, 1, 9999),
     "defaults.learn_count.dwell": (float, 0, 3600),
-    "advanced.request_delay": (float, 0, 60),
-    "advanced.request_delay_jitter": (float, 0, 60),
-    "advanced.max_retries": (int, 0, 10),
-    "advanced.retry_delay": (float, 0, 300),
-    "advanced.learn_count_dwell": (float, 0, 3600),
-    "llm.temperature": (float, 0, 2),
-    "llm.max_tokens": (int, 0, 200000),
-    "llm.timeout": (int, 5, 1800),
     "storage.log_retention_days": (int, 1, 3650),
     "storage.task_retention_days": (int, 0, 3650),
     "ui.completed_page_size": (int, 10, 100),
@@ -147,9 +115,7 @@ BOOL_RULES = (
 
 # 路径 → 允许值（大小写不敏感的用大写列出，统一归一为大写）
 ENUM_RULES = {
-    "defaults.video.mode": ("instant", "real_time", "hybrid"),
-    "defaults.answer.mode": ("ai", "manual"),
-    "defaults.answer.no_answer_action": ("skip", "random"),
+    **config.ENUM_RULES,
     "defaults.download.scope": ("all", "chapters"),
     "advanced.log_level": ("DEBUG", "INFO", "WARNING", "ERROR"),
 }
@@ -554,8 +520,10 @@ def _apply_source_config(data: dict, legacy: dict, only_empty: bool = False) -> 
     return applied
 
 
-def source_config_info() -> dict:
-    """源配置可用性（界面用于显示可导入项）"""
+def source_config_info(*, inspect_content: bool = True) -> dict:
+    """日常设置刷新只检查文件是否存在，避免解析旧文件或暴露其连接参数。"""
+    if not inspect_content:
+        return {"exists": os.path.isfile(paths.SOURCE_CONFIG), "path": paths.SOURCE_CONFIG}
     legacy = _read_source_config()
     llm = legacy.get("llm", {}) if isinstance(legacy.get("llm"), dict) else {}
     return {
@@ -575,7 +543,7 @@ def import_from_source_config(only_empty: bool = True) -> dict:
     """
     legacy = _read_source_config()
     if not legacy:
-        return {"imported": False, "reason": "未找到源 CLI 的配置文件", "applied": []}
+        return {"imported": False, "reason": "未找到可用的旧版配置文件", "applied": []}
 
     global _cache
     with _lock:
@@ -598,6 +566,15 @@ def _store() -> SettingsStore:
         if _storage is None:
             _storage = SettingsStore()
         return _storage
+
+
+def close():
+    """服务退出时释放数据库，下一次启动重新读取配置。"""
+    global _storage, _cache
+    with _lock:
+        if _storage is not None:
+            _storage.close()
+        _storage = _cache = None
 
 
 def _migrate_from_json_once():
@@ -626,8 +603,7 @@ def ensure_initialized():
     """
     首次启动写默认值
 
-    源 CLI 配置的导入由服务启动时调用 import_from_source_config(only_empty=True) 完成，
-    这样"导入"接口报告的结果始终反映真实发生的变更。
+    历史配置只在用户主动导入或明确指定迁移目录时合并。
     """
     store = _store()
     if store.has(SETTINGS_KEY):
@@ -641,10 +617,7 @@ def _persist(data: dict):
     """写入数据库，同时留一份 JSON 备份便于人工查看"""
     _store().set(SETTINGS_KEY, data)
     try:
-        tmp = paths.SETTINGS_BACKUP_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, paths.SETTINGS_BACKUP_FILE)
+        write_json(paths.SETTINGS_BACKUP_FILE, data)
     except OSError:
         pass  # 备份失败不影响主存储
 

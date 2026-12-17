@@ -118,7 +118,7 @@ class LearnCountParams(BaseModel):
     dwell: float = Field(default=30, ge=0, le=3600)
 
 
-class DownloadParams(BaseModel):
+class DownloadParams(BaseModel, extra="forbid"):
     path: str = "data/downloads"
     scope: str = "all"
     chapters: List[str] = Field(default_factory=list)
@@ -132,13 +132,15 @@ class DownloadParams(BaseModel):
 
     @model_validator(mode="after")
     def _selected_chapters(self):
+        if self.scope == "all" and self.chapters:
+            raise ValueError("填写章节 ID 时，下载范围必须是指定章节")
         self.chapters = list(dict.fromkeys(str(item).strip() for item in self.chapters if str(item).strip()))
         if self.scope == "chapters" and not self.chapters:
             raise ValueError("指定章节下载时必须填写至少一个章节 ID")
         return self
 
 
-class SelectionParams(BaseModel):
+class SelectionParams(BaseModel, extra="forbid"):
     """作业/考试的选择范围：全部待做，或只做勾选的条目"""
     mode: str = "all"
     ids: List[str] = Field(default_factory=list)
@@ -152,6 +154,8 @@ class SelectionParams(BaseModel):
 
     @model_validator(mode="after")
     def _normalize(self):
+        if self.mode == "all" and self.ids:
+            raise ValueError("勾选条目时必须指定选择模式，不能同时选择全部")
         self.ids = list(dict.fromkeys(
             str(item).strip() for item in self.ids if str(item).strip()))
         if self.mode == "selected" and not self.ids:
@@ -165,7 +169,7 @@ class CourseAllParams(BaseModel):
     answer: Optional[AnswerParams] = None
 
 
-class ExamParams(BaseModel):
+class ExamParams(BaseModel, extra="forbid"):
     """考试参数：url 非空时按「答题页直连」模式作答该场考试"""
     url: str = ""
 
@@ -175,10 +179,11 @@ class ExamParams(BaseModel):
         value = str(value or "").strip()
         if not value:
             return ""
-        lowered = value.lower()
-        if "chaoxing.com" not in lowered or "reversionteststartnew" not in lowered:
-            raise ValueError("请粘贴学习通考试答题页地址（含 reVersionTestStartNew 与 enc 参数）")
-        return value
+        from courseark.content.exam_answer_page import parse_exam_url
+        try:
+            return parse_exam_url(value)["url"]
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
 
 
 class TaskParams(BaseModel):
@@ -207,18 +212,32 @@ class TaskParams(BaseModel):
             "advanced": dict(settings.resolve("advanced", {}) or {}),
         }
         for key, value in (overrides or {}).items():
-            if value is None:
-                continue
-            if key == "advanced":
-                merged["advanced"] = {**merged["advanced"], **value}
-            elif key == "selection" and isinstance(value, dict):
-                # ids 是列表：用户提交了什么就整体替换，不与默认值拼接
-                merged["selection"] = {**merged.get("selection", {}), **value}
-            elif isinstance(value, dict):
-                merged[key] = {**merged.get(key, {}), **value}
+            if key not in merged:
+                raise ValueError("存在无法识别的任务参数，请核对任务类型和选择范围")
+            if not isinstance(value, dict):
+                raise ValueError(f"任务参数 {key} 必须是对象，请重新检查选择范围")
+            if key == "selection" and value.get("ids") and "mode" not in value:
+                raise ValueError("选择条目时必须同时指定选择方式")
+            # ids 和 chapters 等列表整体替换，避免把新选择与旧默认范围拼接。
+            merged[key] = {**merged[key], **value}
         if feature and feature != 'download':
             merged['download'] = DownloadParams().model_dump()
         return cls.model_validate(merged)
+
+    def check_target(self, feature: str, course_id: str, class_id: str) -> None:
+        """入队和恢复执行都按相同的账号课程范围解释快照。"""
+        if feature not in FEATURES:
+            raise ValueError("任务功能已失效，请重新创建任务")
+        if self.selection.mode == "selected" and feature not in ("independent_homework", "exam"):
+            raise ValueError("当前任务类型不支持按条目选择")
+        if self.exam.url:
+            if feature != "exam" or self.selection.mode == "selected":
+                raise ValueError("答题页地址仅适用于单场考试，不能同时勾选条目")
+            from courseark.content.exam_answer_page import parse_exam_url
+
+            entry = parse_exam_url(self.exam.url)
+            if (course_id, class_id) != (entry["course_id"], entry["class_id"]):
+                raise ValueError("答题页与所选课程或班级不一致，请核对后再创建任务")
 
     def snapshot(self) -> dict:
         return self.model_dump()
@@ -256,7 +275,7 @@ class RunCreateRequest(BaseModel):
     params: Dict[str, Any] = Field(default_factory=dict)
     note: str = Field(default="", max_length=200)
     # 定时开始：Unix 时间戳（秒）。0 / 缺省表示创建后立即排队执行
-    not_before: float = Field(default=0, ge=0)
+    not_before: float = Field(default=0, ge=0, allow_inf_nan=False)
 
     @field_validator("feature")
     @classmethod
@@ -306,11 +325,19 @@ def build_tasks(request: RunCreateRequest) -> tuple:
     run_id = new_run_id()
     created = time.time()
     params = TaskParams.from_settings(request.params, feature=request.feature)
+    if len(request.targets) > 1:
+        if params.exam.url:
+            raise ValueError("按答题页地址创建任务时只允许选择一个账号的一门课程")
+        if params.selection.mode == "selected" or params.download.scope == "chapters":
+            raise ValueError("按条目或章节选择时只允许选择一个账号的一门课程")
+    first = request.targets[0]
+    params.check_target(request.feature, first.course_id, first.class_id)
     snapshot = params.for_feature(request.feature)
 
     tasks = []
+    profiles = {item["id"]: item for item in accounts.list_accounts()}
     for target in request.targets:
-        account = accounts.get_account(target.account_id, public=False)
+        account = profiles.get(target.account_id)
         if not account:
             raise ValueError(f"账号不存在: {target.account_id}")
         if not account.get("enabled", True):
@@ -331,3 +358,14 @@ def build_tasks(request: RunCreateRequest) -> tuple:
             "not_before": request.not_before or None,
         })
     return run_id, tasks, params
+
+
+def actionable_filters(*, reminders=False):
+    """只提示可以用原账号重新执行、还没有被后续任务接替的失败记录。"""
+    from . import accounts
+
+    filters = {"actionable": True,
+               "enabled_ids": [a["id"] for a in accounts.list_accounts() if a.get("enabled", True)]}
+    if reminders:
+        filters["dismissed"] = settings.resolve("ui.dismissed_resume_tasks", []) or []
+    return filters

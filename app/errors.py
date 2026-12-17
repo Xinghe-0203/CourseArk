@@ -21,6 +21,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from courseark.redaction import redact, redact_data
+
 _logger = logging.getLogger("courseark.errors")
 
 # 常见参数名的中文名：422 文案里用「每页条数 limit」而不是裸字段名
@@ -166,7 +168,7 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(ApiError)
     async def _api_error(request: Request, exc: ApiError):
-        return JSONResponse(status_code=exc.status_code, content=exc.body())
+        return JSONResponse(status_code=exc.status_code, content=redact_data(exc.body()))
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):
@@ -185,7 +187,7 @@ def install(app: FastAPI) -> None:
         elif exc.status_code == 405 and detail == "Method Not Allowed":
             detail = f"接口不支持 {request.method} 方法：{request.url.path}"
         return JSONResponse(status_code=exc.status_code,
-                            content={"detail": detail, "code": _default_code(exc.status_code)},
+                            content={"detail": redact(detail), "code": _default_code(exc.status_code)},
                             headers=getattr(exc, "headers", None))
 
     @app.exception_handler(Exception)
@@ -193,7 +195,7 @@ def install(app: FastAPI) -> None:
         # 未预料的异常：对外只给引用号，完整堆栈进日志，避免把本机路径等细节暴露给页面
         reference = uuid.uuid4().hex[:12]
         _logger.error("未处理的异常 [%s] %s %s\n%s", reference, request.method,
-                      request.url.path, traceback.format_exc())
+                      redact(request.url.path), redact(traceback.format_exc()))
         return JSONResponse(
             status_code=500,
             content={

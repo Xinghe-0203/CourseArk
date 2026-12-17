@@ -41,7 +41,7 @@ def test_multiline_traceback_becomes_single_event(manager):
     for line in _traceback_lines():
         instance._handle_line("tb-task", "acc", line)
     # 缓冲未满 50 行、未超 2s 窗口：尚未落库
-    assert instance._traceback_buffer is not None
+    assert instance._streams["tb-task"].frames is not None
     # JSON 行出现即断 → 触发 flush
     instance._handle_line("tb-task", "acc", json.dumps({"event": "log", "message": "x"}))
     rows = [r for r in db.list_events("tb-task") if r["stage"] == "raw"]
@@ -62,8 +62,8 @@ def test_traceback_50_line_upper_bound(manager):
     for line in lines[:50]:
         instance._handle_line("tb-task", "acc", line)
     # 第 50 行时已触发 flush（上界），并重开空缓冲继续聚合剩余行
-    assert instance._traceback_buffer is not None
-    assert instance._traceback_buffer[0] == []
+    assert instance._streams["tb-task"].frames is not None
+    assert instance._streams["tb-task"].frames == []
     rows = [r for r in db.list_events("tb-task") if r["stage"] == "raw"]
     assert len(rows) == 1
     payload = json.loads(rows[0]["payload_json"])
@@ -83,11 +83,11 @@ def test_traceback_two_second_window_flush(manager):
     instance._handle_line("tb-task", "acc", "Traceback (most recent call last):")
     instance._handle_line("tb-task", "acc", "  frame A")
     # 把窗口起点拨回 3s 前：下一条到达即超窗 flush
-    instance._traceback_buffer[1] = time.time() - 3.0
+    instance._streams["tb-task"].started = time.monotonic() - 3.0
     instance._handle_line("tb-task", "acc", "  frame B")
     rows = [r for r in db.list_events("tb-task") if r["stage"] == "raw"]
     assert len(rows) == 1
-    assert instance._traceback_buffer is None
+    assert instance._streams["tb-task"].frames is None
     assert "frame B" in rows[0]["message"]
 
 
@@ -101,7 +101,7 @@ def test_new_traceback_header_resets_buffer(manager):
     rows = [r for r in db.list_events("tb-task") if r["stage"] == "raw"]
     assert len(rows) == 1
     assert "old frame" in rows[0]["message"]
-    assert instance._traceback_buffer[0] == ["Traceback (most recent call last):"]
+    assert instance._streams["tb-task"].frames == ["Traceback (most recent call last):"]
 
 
 def test_monitor_final_flush_on_exit(manager):
@@ -145,7 +145,7 @@ def test_normal_raw_logs_not_affected(manager):
     _seed(instance)
     instance._handle_line("tb-task", "acc", "普通日志一行")
     instance._handle_line("tb-task", "acc", "另一行日志")
-    assert instance._traceback_buffer is None
+    assert instance._streams["tb-task"].frames is None
     rows = [r for r in db.list_events("tb-task") if r["stage"] == "raw"]
     assert [r["message"] for r in rows] == ["普通日志一行", "另一行日志"]
     assert all(r["level"] == "info" for r in rows)

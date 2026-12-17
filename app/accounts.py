@@ -14,10 +14,13 @@
 import json
 import os
 import re
-import shutil
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from courseark.storage import atomic_write, write_json
 
 from . import paths
 
@@ -88,18 +91,13 @@ def _read_raw(strict: bool = False) -> dict:
 
 def _write_raw(data: dict):
     """原子写入；替换前把当前完好的文件留作备份（损坏恢复的唯一来源）。"""
-    os.makedirs(os.path.dirname(paths.ACCOUNTS_FILE), exist_ok=True)
-    tmp = paths.ACCOUNTS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    if _problem == "" and os.path.exists(paths.ACCOUNTS_FILE):
+    path = Path(paths.ACCOUNTS_FILE)
+    if _problem == "" and path.exists():
         try:
-            shutil.copy2(paths.ACCOUNTS_FILE, backup_file())
+            atomic_write(backup_file(), path.read_bytes(), durable=True)
         except OSError:
-            pass  # 备份失败不影响本次写入
-    os.replace(tmp, paths.ACCOUNTS_FILE)
+            pass  # 备份不可写时仍允许保存主文件。
+    write_json(path, data, durable=True)
 
 
 def storage_status() -> dict:
@@ -201,6 +199,14 @@ def get_account(account_id: str, public: bool = True):
     return None
 
 
+@contextmanager
+def current_credentials(snapshot: dict):
+    """持有账号锁直到异步结果保存完成，防止检查通过后账号又被修改。"""
+    with _lock:
+        active = get_account(snapshot["id"], public=False)
+        yield bool(active and all(snapshot.get(k) == active.get(k) for k in ("username", "password")))
+
+
 def get_account_by_username(username: str):
     target = str(username or "").strip()
     for account in list_accounts(public=False):
@@ -253,8 +259,13 @@ def update_account(account_id: str, updates: dict) -> dict:
         for account in data["accounts"]:
             if account.get("id") != account_id:
                 continue
-            if "username" in updates and updates["username"]:
+            identity_changed = False
+            password_changed = bool(updates.get("password") and updates["password"] != account.get("password"))
+            if "username" in updates:
                 username = validate_username(updates["username"])
+                identity_changed = username != account["username"]
+                if identity_changed and not updates.get("password"):
+                    raise ValueError("更换登录账号时请填写对应的密码")
                 if any(
                     str(other.get("username", "")).strip() == username and other.get("id") != account_id
                     for other in data["accounts"]
@@ -268,6 +279,12 @@ def update_account(account_id: str, updates: dict) -> dict:
             # 密码只允许覆盖，不回显
             if updates.get("password"):
                 account["password"] = str(updates["password"])
+            if identity_changed or password_changed:
+                account.update(login_state="unknown", last_login_at=None, last_error="")
+            if identity_changed:
+                # 历史任务和已打开的验证窗口仍归原账号，不能沿用新身份执行或回写。
+                account.update(id=uuid.uuid4().hex, display_name="", last_sync_at=None,
+                               last_sync_status="", last_sync_error="")
             account["updated_at"] = _now()
             _write_raw(data)
             return public_view(account)
@@ -294,12 +311,20 @@ def mark_login(account_id: str, ok: bool, error: str = "", display_name: str = "
     })
 
 
-def mark_sync(account_id: str, ok: bool, error: str = ""):
-    _mark(account_id, {
+def mark_sync(account_id: str, ok: bool, error: str = "", *, missing: int = 0,
+              display_name: str = "", login_failed: bool = False):
+    """一次写入登录和同步状态，后续验证登录不会抹去最近一次同步结果。"""
+    fields = {
         "last_sync_at": _now(),
-        "last_sync_status": "ok" if ok else "failed",
+        "last_sync_status": ("partial" if missing else "ok") if ok else "failed",
+        "last_sync_error": str(error)[:500],
         "last_error": "" if ok else str(error)[:500],
-    })
+    }
+    if ok or login_failed:
+        fields.update(login_state="ok" if ok else "failed", last_login_at=_now())
+    if ok and display_name:
+        fields["display_name"] = display_name
+    _mark(account_id, fields)
 
 
 def _mark(account_id: str, fields: dict):

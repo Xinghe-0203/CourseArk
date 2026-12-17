@@ -72,7 +72,7 @@ def test_task_manager_payload_uses_configured_data_paths(app_client, sandbox):
         "username": "13800000001", "password": "secret",
     }).json()
     private_account = accounts.get_account(account["id"], public=False)
-    payload = main_module.manager._build_task_file(
+    payload = main_module.manager._build_task_payload(
         {
             "id": "task-path-test",
             "account_id": account["id"],
@@ -108,7 +108,7 @@ def test_task_manager_launches_worker_with_active_python(app_client, sandbox, mo
     monkeypatch.setattr(task_manager.subprocess, "Popen", capture)
     main_module.manager._launch_pending(row)
 
-    assert captured["args"][:2] == [sys.executable, paths.WORKER_RUNNER]
+    assert captured["args"] == [sys.executable, "-B", paths.WORKER_RUNNER, "task"]
 
 
 class _CompletedProcess:
@@ -129,7 +129,7 @@ class _CompletedProcess:
         pass
 
 
-def test_sync_and_session_jobs_pass_task_directory(app_client, sandbox, monkeypatch):
+def test_sync_and_session_jobs_pass_private_stdin(app_client, sandbox, monkeypatch):
     from app import main as main_module, paths
     from app import session_service, sync_service
 
@@ -138,12 +138,22 @@ def test_sync_and_session_jobs_pass_task_directory(app_client, sandbox, monkeypa
     }).json()
     captured = []
 
-    def capture_sync(args, **kwargs):
-        with open(args[-1], encoding="utf-8") as handle:
-            captured.append(("sync", args, json.load(handle)))
-        return _CompletedProcess()
+    class Capture(io.BytesIO):
+        def __init__(self, args):
+            super().__init__()
+            self.args = args
 
-    monkeypatch.setattr(sync_service.subprocess, "Popen", capture_sync)
+        def close(self):
+            if not self.closed:
+                captured.append((self.args[-1], self.args, json.loads(self.getvalue())))
+            super().close()
+
+    def capture_sync(args, **kwargs):
+        process = _CompletedProcess()
+        process.stdin = Capture(args)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", capture_sync)
     db = main_module.manager.db
     hub = main_module.hub
     sync_service.sync_account(db, hub, account["id"], blocking=True)
@@ -158,14 +168,15 @@ def test_sync_and_session_jobs_pass_task_directory(app_client, sandbox, monkeypa
     }).encode("utf-8") + b"\n"
 
     def capture_session(args, **kwargs):
-        with open(args[-1], encoding="utf-8") as handle:
-            captured.append(("session", args, json.load(handle)))
-        return _CompletedProcess(session_output)
+        process = _CompletedProcess(session_output)
+        process.stdin = Capture(args)
+        return process
 
-    monkeypatch.setattr(session_service.subprocess, "Popen", capture_session)
+    monkeypatch.setattr(subprocess, "Popen", capture_session)
     service = session_service.SessionService()
     service.fetch(account["id"], blocking=True)
 
     assert [name for name, _, _ in captured] == ["sync", "session"]
     assert all(args[0] == sys.executable for _, args, _ in captured)
-    assert all(job["task_dir"] == paths.TASK_DIR for _, _, job in captured)
+    assert all(job["password"] == "secret" and "secret" not in str(args) for _, args, job in captured)
+    assert not os.listdir(paths.TASK_DIR)

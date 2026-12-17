@@ -39,13 +39,15 @@ def reduce_progress(state: dict, event: str, payload: dict) -> dict:
     修改——本函数的所有写入都落在新建容器或复制后的 unit 上）。
     """
     src = state if isinstance(state, dict) else None
+    prior = src.get('units') if src else None
     result = {
-        'units': dict(src.get('units') or {}) if src else {},
+        'units': dict(prior) if isinstance(prior, dict) else {},
         'sealed': bool(src.get('sealed')) if src else False,
     }
     units = result['units']
     if event == 'work_plan':
-        for item in payload.get('units', []):
+        planned = payload.get('units')
+        for item in planned if isinstance(planned, list) else ():
             if isinstance(item, dict) and item.get('id'):
                 key = str(item['id'])
                 # payload 先展开、旧 unit 后展开：与 deepcopy 版语义一致（旧值优先）

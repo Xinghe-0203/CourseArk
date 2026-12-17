@@ -1,21 +1,13 @@
 # -*- coding: utf-8 -*-
-"""字体解密残留部首码位的归位（cli_copy.core.text_norm）单元测试。
+"""字体解密残留部首码位的归位（courseark.content.text_norm）单元测试。
 
 背景：学习通的加密字体把真实汉字换成某个部首的字形，轮廓反查只能查到部首码位，
 于是题干与选项里会出现 ⽤（U+2F64）、⻚（U+2EDA）这类「看着像字、其实是部首」的
 字符。2026-11 实机日志里 `常⻅热处理缺陷` 就因此被判成不可读。
 """
 
-import os
-import sys
 
-WEBUI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CLI_COPY = os.path.join(WEBUI_ROOT, "cli_copy")
-for path in (WEBUI_ROOT, CLI_COPY):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-from core.text_norm import normalize_radicals  # noqa: E402
+from courseark.content.text_norm import normalize_radicals
 
 
 def test_kangxi_radicals_are_normalized():
@@ -51,7 +43,7 @@ def test_normalization_is_idempotent():
 
 def test_stem_and_options_are_clean_after_parse():
     """题干与选项都要经过归位，不能把部首带进 LLM 与答题缓存。"""
-    from core import work_form
+    from courseark.content import work_form
 
     html = """
 <html><body><form id="submitForm" method="post" action="/mooc-ans/work/addStudentWorkNewWeb?_classId=1">

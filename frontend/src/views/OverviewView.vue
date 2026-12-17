@@ -72,7 +72,7 @@ const workers = computed(
 async function load() {
   try {
     const [failed, finished] = await Promise.all([
-      api.tasks.list({ status: "failed,interrupted", limit: 5 }),
+      api.tasks.list({ status: "failed,interrupted", actionable: true, limit: 5 }),
       api.completed({ limit: 8 }),
     ]);
     failedTasks.value = failed.items as CompletedTask[];

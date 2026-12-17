@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import {
+  ArrowLeft,
   CalendarClock,
   CircleCheck,
   Clock3,
@@ -13,7 +14,8 @@ import {
   Square,
   Trash2,
 } from "lucide-vue-next";
-import { api, describeError } from "../../api";
+import { api } from "../../api";
+import { useTaskDetail } from "../../useTaskDetail";
 import { closeTaskDetail, controlTask, dismissResumeTask, state } from "../../store";
 import { confirm } from "../../services/confirm";
 import { toast } from "../../services/toast";
@@ -27,71 +29,25 @@ import ScheduleDialog from "./ScheduleDialog.vue";
 import AnswerPanel from "./AnswerPanel.vue";
 import LogViewer from "./LogViewer.vue";
 import UnitList from "./UnitList.vue";
-import type { Task, TaskEvent, UnitItem } from "../../types";
+import type { TaskEvent, UnitItem } from "../../types";
 
-const task = ref<Task | null>(null);
-const loading = ref(true);
-const error = ref("");
+const { current, loading, refreshing, error, load } = useTaskDetail(state);
 const tab = ref<"overview" | "units" | "answers" | "logs" | "params">("overview");
 const scheduling = ref(false);
-const refreshing = ref(false);
-
-let loadTimer: ReturnType<typeof setTimeout> | undefined;
-
-async function load(quiet = false) {
-  const id = state.detailTaskId;
-  if (!id) return;
-  if (!quiet) loading.value = true;
-  try {
-    const data = await api.tasks.detail(id);
-    if (state.detailTaskId !== id) return; // 期间切换了任务
-    task.value = data;
-    error.value = "";
-  } catch (exc) {
-    error.value = describeError(exc);
-  } finally {
-    loading.value = false;
-  }
-}
-
-function scheduleReload(delay = 500) {
-  if (loadTimer || !state.detailTaskId) return;
-  refreshing.value = true;
-  loadTimer = setTimeout(() => {
-    loadTimer = undefined;
-    refreshing.value = false;
-    void load(true);
-  }, delay);
-}
-
-watch(
-  () => state.eventRevision,
-  () => scheduleReload(),
-);
-// 重新执行会把 detailTaskId 换成新任务：立即换数据，而不是继续显示旧任务
-watch(
-  () => state.detailTaskId,
-  (id) => {
-    if (!id) return;
-    task.value = null;
-    error.value = "";
-    loading.value = true;
-    tab.value = "overview";
-    void load();
-  },
-);
-watch(
-  () => state.revision,
-  () => scheduleReload(400),
+const showingSource = ref(false);
+const sourceId = computed(() =>
+  showingSource.value && current.value?.retry_source_available ? current.value.retry_of : null,
 );
 
-void load();
-
-onUnmounted(() => {
-  if (loadTimer) clearTimeout(loadTimer);
+watch(() => state.detailTaskId, () => {
+  scheduling.value = false;
+  showingSource.value = false;
+  tab.value = "overview";
+});
+watch(() => current.value?.retry_source_available, (available) => {
+  if (!available) showingSource.value = false;
 });
 
-const current = computed(() => task.value);
 const stats = computed<Record<string, unknown>>(() => (current.value?.stats || {}) as Record<string, unknown>);
 const quizFailure = computed(() => current.value?.status === "failed" ? current.value.stats?.quiz_failure : undefined);
 
@@ -332,14 +288,15 @@ function operation(op: "pause" | "resume" | "stop" | "retry") {
 }
 
 async function removeTask() {
-  if (!current.value) return;
+  const target = current.value;
+  if (!target) return;
   const ok = await confirm({
     title: "删除任务记录",
-    message: `将删除「${current.value.course_name || "这个任务"}」及其全部日志、逐题记录。此操作不可恢复。`,
+    message: `将删除「${target.course_name || "这个任务"}」及其全部日志、逐题记录。此操作不可恢复。`,
     confirmText: "删除",
     danger: true,
   });
-  if (ok) await controlTask(current.value, "delete");
+  if (ok && current.value?.id === target.id) await controlTask(target, "delete");
 }
 
 function copyParams() {
@@ -356,12 +313,12 @@ function copyParams() {
     v-if="state.detailTaskId"
     drawer
     size="wide"
-    :title="current?.course_name || '任务详情'"
+    :title="sourceId ? '原任务日志' : current?.course_name || '任务详情'"
     :subtitle="current ? `${current.account_label || '未命名账号'} · ${current.feature_label}` : ''"
     @close="closeTaskDetail"
   >
     <template #header>
-      <StatusPill v-if="current" :status="current.status" size="lg" />
+      <StatusPill v-if="current && !sourceId" :status="current.status" size="lg" />
       <span v-if="refreshing" class="loading-inline tiny"><span class="loading-dot" />更新中</span>
     </template>
 
@@ -374,7 +331,19 @@ function copyParams() {
       <button class="btn sm secondary" @click="load()">重试</button>
     </div>
 
+    <div v-else-if="current && sourceId" class="stack" style="padding: 18px 20px">
+      <div class="row between wrap small muted">
+        <span>{{ current.course_name }}</span>
+        <span class="mono">{{ sourceId }}</span>
+      </div>
+      <LogViewer :key="sourceId" :task-id="sourceId" />
+    </div>
+
     <div v-else-if="current" class="stack" style="padding: 18px 20px; gap: 16px">
+      <div v-if="error" class="callout warning">
+        <span class="grow">详情更新失败，当前显示上次读取的内容。{{ error }}</span>
+        <button class="btn sm secondary" :disabled="refreshing" @click="load()">重试</button>
+      </div>
       <!-- 概况条：进度 + 关键时间 -->
       <div class="row wrap" style="gap: 20px">
         <div class="grow" style="min-width: 240px">
@@ -414,6 +383,13 @@ function copyParams() {
         </div>
       </div>
 
+      <div v-if="current.retry_of" class="row between wrap small muted">
+        <span>原任务 <span class="mono">{{ current.retry_of }}</span></span>
+        <button v-if="current.retry_source_available" class="btn sm secondary" @click="showingSource = true">
+          查看原任务日志
+        </button>
+        <span v-else>原任务记录不可用或已清理</span>
+      </div>
 
       <!-- 失败/中断原因 -->
       <Callout
@@ -668,7 +644,15 @@ function copyParams() {
     </div>
 
     <template #footer>
-      <div v-if="current" class="row between w-100">
+      <div v-if="sourceId" class="row between w-100">
+        <button class="btn sm secondary" @click="showingSource = false">
+          <ArrowLeft :size="13" />返回重试任务
+        </button>
+        <a class="btn sm secondary" :href="api.tasks.eventsExportUrl({ format: 'json', task_id: sourceId })" download>
+          <Download :size="13" />导出原任务事件
+        </a>
+      </div>
+      <div v-else-if="current" class="row between w-100">
         <div class="row small muted">
           <Clock3 :size="13" />
           <span>{{ finished ? `结束状态：${statusLabel(current.status)}` : statusLabel(current.status) }}</span>
@@ -684,7 +668,7 @@ function copyParams() {
           >
             <Download :size="13" />导出事件
           </a>
-          <a v-if="examUrl" class="btn sm secondary" :href="examUrl" target="_blank" rel="noreferrer noopener">
+          <a v-if="current.exam_page_url" class="btn sm secondary" :href="current.exam_page_url" target="_blank" rel="noreferrer noopener">
             <ExternalLink :size="13" />打开考试页
           </a>
           <button v-if="finished" class="btn sm danger-quiet" @click="removeTask">

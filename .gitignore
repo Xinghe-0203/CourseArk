@@ -1,6 +1,5 @@
 # 运行数据：账号、设置、任务、日志、答题缓存（网页版在项目 data/，桌面版在 %APPDATA%）
 data/
-cli_copy/config.yml
 *.db
 *.db-shm
 *.db-wal

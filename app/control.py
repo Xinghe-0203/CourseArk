@@ -9,7 +9,10 @@ Web 进程与 Worker 之间的本地 IPC：
 
 import json
 import os
+import threading
 import time
+
+from courseark.storage import write_json
 
 from . import paths
 
@@ -18,31 +21,29 @@ PAUSE = "pause"
 STOP = "stop"
 
 VALID_COMMANDS = (RUN, PAUSE, STOP)
+_lock = threading.Lock()
 
 
 def write_command(task_id: str, command: str, reason: str = "") -> dict:
     if command not in VALID_COMMANDS:
         raise ValueError(f"非法控制命令: {command}")
-    payload = {
-        "command": command,
-        "version": _next_version(task_id),
-        "updated_at": time.time(),
-        "reason": reason,
-    }
-    path = paths.control_path(task_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
-    os.replace(tmp, path)
-    return payload
+    with _lock:
+        payload = {
+            "command": command,
+            "version": _next_version(task_id),
+            "updated_at": time.time(),
+            "reason": reason,
+        }
+        write_json(paths.control_path(task_id), payload)
+        return payload
 
 
 def read_command(task_id: str) -> dict:
     path = paths.control_path(task_id)
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            payload = json.load(f)
+            return payload if isinstance(payload, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -54,10 +55,11 @@ def ensure_run(task_id: str) -> dict:
 
 def clear(task_id: str):
     path = paths.control_path(task_id)
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+    with _lock:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _next_version(task_id: str) -> int:

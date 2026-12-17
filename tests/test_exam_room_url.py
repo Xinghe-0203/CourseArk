@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import exam_answer_page as page
-from functions import exam_room_url as flow
+from courseark.content import exam_answer_page as page
+from courseark.execution import exam_page as flow
 
 URL = ("https://mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew?"
        "courseId=244694077&classId=151670988&tId=11021171&id=171477623&p=1&tag=1"
@@ -36,7 +36,7 @@ class FakeLog:
 
 
 class FakeExam:
-    """替代 DealExam：只保留 URL 流程用到的接口"""
+    """替代 WorkService：只保留 URL 流程用到的接口"""
 
     def __init__(self, answers=None):
         self.answers = answers or ["C", "true"]
@@ -127,7 +127,7 @@ class TestAnswerAll:
 
         monkeypatch.setattr(flow, "doGet", fake_get)
         monkeypatch.setattr(flow, "doPost", fake_post)
-        monkeypatch.setattr(flow.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(flow.runtime, "sleep", lambda seconds: None)
 
         room = _room(answers=["C", "true"])
         stats = room._answer_all(page.parse_answer_page(PAGE1), "vue3第一章测试题")
@@ -174,7 +174,7 @@ class TestAnswerAll:
         monkeypatch.setattr(flow, "doGet", lambda url, headers=None, **k: PAGE1)
         monkeypatch.setattr(flow, "doPost", lambda url, headers=None, data=None, **k:
                             json.dumps({"status": "success", "data": "1|2|enc"}))
-        monkeypatch.setattr(flow.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(flow.runtime, "sleep", lambda seconds: None)
 
         room = _room()
         with pytest.raises(page.ExamUrlError) as err:

@@ -85,7 +85,7 @@ async function main() {
   fs.mkdirSync(sitePackages, { recursive: true });
   run(buildVenvPython, [
     "-m", "pip", "install", "--disable-pip-version-check", "--no-warn-script-location",
-    "--target", sitePackages, "-r", requirementsPath,
+    "--no-compile", "--target", sitePackages, "-r", requirementsPath,
   ]);
 
   const pthPath = path.join(runtimeRoot, "python313._pth");
@@ -98,7 +98,7 @@ async function main() {
   if (!active.some((line) => line.trim() === "import site")) lines.push("import site");
   fs.writeFileSync(pthPath, `${lines.filter(Boolean).join("\r\n")}\r\n`, "utf8");
 
-  run(path.join(runtimeRoot, "python.exe"), ["-c", [
+  run(path.join(runtimeRoot, "python.exe"), ["-B", "-c", [
     "import fastapi, fontTools, loguru, lxml.etree, multipart, playwright.sync_api,",
     "PIL, pyDes, pydantic, requests, uvicorn, yaml",
   ].join(" ") + "; print('Embedded Python runtime imports OK')"]);

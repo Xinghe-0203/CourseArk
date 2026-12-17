@@ -20,7 +20,7 @@ class RecordingSink:
 
 
 def test_event_sink_writes_redacted_task_log(tmp_path):
-    from core import runtime
+    from courseark import runtime
 
     log_path = tmp_path / "task.log"
     stream = io.StringIO()
@@ -37,7 +37,7 @@ def test_event_sink_writes_redacted_task_log(tmp_path):
 
 
 def test_event_sink_file_failure_does_not_break_events(tmp_path):
-    from core import runtime
+    from courseark import runtime
 
     sink = runtime.EventSink(task_id="t", stream=io.StringIO(),
                              file_path=str(tmp_path / "no-such-dir" / "deep" / "t.log"))
@@ -49,10 +49,10 @@ def test_event_sink_file_failure_does_not_break_events(tmp_path):
 
 
 def test_stats_ui_reports_each_completion_in_order():
-    from worker.runner import TaskStatsUI
+    from worker.runner import TaskProgress
 
     sink = RecordingSink()
-    ui = TaskStatsUI(sink)
+    ui = TaskProgress(sink)
 
     ui.count_success()
     assert sink.progress_payloads()[-1]["success"] == 1
@@ -73,7 +73,7 @@ def test_stats_ui_reports_each_completion_in_order():
 def test_deal_video_counts_ui_per_video(monkeypatch):
     from unittest.mock import Mock
 
-    from functions.deal_video import DealVideo
+    from courseark.execution.video import VideoBatch
 
     class FakeVideo:
         def __init__(self, name, ok=True):
@@ -86,21 +86,21 @@ def test_deal_video_counts_ui_per_video(monkeypatch):
     ui.count_skipped = lambda n=1: ui.emit("count", payload={"skipped": n})
 
     good = FakeVideo("视频一")
-    DealVideo(None, None, Mock(), ui).batch_run_videos(
+    VideoBatch(None, None, Mock(), ui).batch_run_videos(
         [{"video": good, "mode": "instant"}], 1)
     assert {"success": 1} in [item["payload"] for item in ui.events if item["event"] == "count"]
 
     bad = FakeVideo("视频二", ok=False)
-    monkeypatch.setattr(DealVideo, "run_video", staticmethod(lambda *a, **k: False))
+    monkeypatch.setattr(VideoBatch, "run_video", staticmethod(lambda *a, **k: False))
     ui2 = RecordingSink()
     ui2.count_failed = lambda n=1: ui2.emit("count", payload={"failed": n})
-    DealVideo(None, None, Mock(), ui2).batch_run_videos(
+    VideoBatch(None, None, Mock(), ui2).batch_run_videos(
         [{"video": bad, "mode": "instant"}], 1)
     assert {"failed": 1} in [item["payload"] for item in ui2.events if item["event"] == "count"]
 
 
 def test_course_execution_counts_on_completion_without_double_report(monkeypatch):
-    from functions import course_execution as module
+    from courseark.execution import course as module
 
     emitted = []
     monkeypatch.setattr(
@@ -160,7 +160,7 @@ def test_course_execution_counts_on_completion_without_double_report(monkeypatch
             return True
 
     monkeypatch.setattr(module, "Video", FakeVideo)
-    monkeypatch.setattr("functions.deal_video.DealVideo", FakeDealVideo)
+    monkeypatch.setattr("courseark.execution.video.VideoBatch", FakeDealVideo)
     execution = module.CourseExecution(Handler())
     monkeypatch.setattr(execution, "discover", lambda: None)
     execution.jobs = [
@@ -178,7 +178,7 @@ def test_course_execution_counts_on_completion_without_double_report(monkeypatch
 
 
 def test_network_errors_become_actionable_messages():
-    from core.exceptions import is_dns_error, is_network_error, network_error_message
+    from courseark.errors import is_dns_error, is_network_error, network_error_message
 
     raw = ("HTTPSConnectionPool(host='passport2.chaoxing.com', port=443): Max retries exceeded "
            "with url: /fanyalogin (Caused by NameResolutionError(\"Failed to resolve "
@@ -216,8 +216,8 @@ def test_deal_video_retries_once_after_transient_network_failure(monkeypatch):
     """实机出现过单次 DNS 抖动、下一条视频立即成功：应重试一次而不是直接记失败。"""
     from unittest.mock import Mock
 
-    from core.exceptions import network_error_message
-    from functions.deal_video import DealVideo
+    from courseark.errors import network_error_message
+    from courseark.execution.video import VideoBatch
 
     raw = ("HTTPSConnectionPool(host='mooc1-1.chaoxing.com', port=443): Max retries exceeded "
            "(Caused by NameResolutionError(\"Failed to resolve 'mooc1-1.chaoxing.com' "
@@ -250,10 +250,10 @@ def test_deal_video_retries_once_after_transient_network_failure(monkeypatch):
         def count_skipped(self, n=1):
             pass
 
-    monkeypatch.setattr(DealVideo, "run_video", staticmethod(fake_run_video))
-    monkeypatch.setattr("functions.deal_video.runtime.sleep", lambda seconds: None)
+    monkeypatch.setattr(VideoBatch, "run_video", staticmethod(fake_run_video))
+    monkeypatch.setattr("courseark.execution.video.runtime.sleep", lambda seconds: None)
     ui = UI()
-    stats = DealVideo(None, None, Mock(), ui).batch_run_videos(
+    stats = VideoBatch(None, None, Mock(), ui).batch_run_videos(
         [{"video": FakeVideo(), "mode": "real_time"}], 1)
     assert len(calls) == 2
     assert stats["success"] == 1 and stats["failed"] == 0
@@ -264,8 +264,8 @@ def test_deal_video_aborts_serial_batch_after_repeated_network_failures(monkeypa
     """单次重试后仍连续失败 3 个：停止后续刷取，不再把剩余视频逐个记成失败。"""
     from unittest.mock import Mock
 
-    from core.exceptions import NetworkException, network_error_message
-    from functions.deal_video import DealVideo
+    from courseark.errors import NetworkException, network_error_message
+    from courseark.execution.video import VideoBatch
 
     calls = []
     raw = ("HTTPSConnectionPool(host='mooc1-1.chaoxing.com', port=443): Max retries exceeded "
@@ -297,12 +297,12 @@ def test_deal_video_aborts_serial_batch_after_repeated_network_failures(monkeypa
         def count_skipped(self, n=1):
             pass
 
-    monkeypatch.setattr(DealVideo, "run_video", staticmethod(fake_run_video))
-    monkeypatch.setattr("functions.deal_video.runtime.sleep", lambda seconds: None)
+    monkeypatch.setattr(VideoBatch, "run_video", staticmethod(fake_run_video))
+    monkeypatch.setattr("courseark.execution.video.runtime.sleep", lambda seconds: None)
     ui = UI()
     tasks = [{"video": FakeVideo(f"视频{i}"), "mode": "real_time"} for i in range(5)]
     with pytest.raises(NetworkException) as caught:
-        DealVideo(None, None, Mock(), ui).batch_run_videos(tasks, 1)
+        VideoBatch(None, None, Mock(), ui).batch_run_videos(tasks, 1)
 
     # 前 3 个视频各重试一次后仍失败；线程池可能已领到下一个任务，但结果不再计入
     assert len(calls) >= 6, calls
@@ -348,12 +348,10 @@ def test_live_activity_prefers_recent_playback_progress(sandbox, monkeypatch):
 
 
 def test_worker_runner_writes_task_log_file(tmp_path, monkeypatch):
-    """runner.main 必须把任务日志真正写进 data/logs/<task_id>.log（此前是 0 字节）。"""
-    import json as _json
-    import sys as _sys
+    """runner.run_task 必须把任务日志真正写进 data/logs/<task_id>.log（此前是 0 字节）。"""
 
-    from core import runtime
-    from core.exceptions import LoginException
+    from courseark import runtime
+    from courseark.errors import LoginException
     from worker import runner
 
     task = {
@@ -372,21 +370,15 @@ def test_worker_runner_writes_task_log_file(tmp_path, monkeypatch):
         "log_dir": str(tmp_path / "logs"),
         "log_retention_days": 7,
     }
-    task_file = tmp_path / "task.json"
-    task_file.write_text(_json.dumps(task, ensure_ascii=False), encoding="utf-8")
-
-    def fake_login(task, sink):
+    def fake_login(task, sink, **kwargs):
         sink.emit("login_started", "正在登录账号 138***0000", stage="login")
         raise LoginException("模拟登录失败")
 
-    previous_sink = runtime._sink
-    monkeypatch.setattr(runner, "login_and_load", fake_login)
+    previous_sink = runtime.get_sink()
+    monkeypatch.setattr(runner, "login", fake_login)
     monkeypatch.setattr(runner, "setup_logging", lambda sink, task=None: None)
-    monkeypatch.setattr(_sys, "argv", ["runner.py", str(task_file)])
-    try:
-        code = runner.main()
-    finally:
-        runtime.set_sink(previous_sink)
+    code = runner.run_task(task)
+    assert runtime.get_sink() is previous_sink
 
     log_path = tmp_path / "logs" / "log-check-task.log"
     assert code == 1

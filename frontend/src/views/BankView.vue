@@ -138,7 +138,7 @@ async function clearAll() {
     confirmText: "清空",
     danger: true,
     requireText: "清空",
-    details: ["源 CLI 的题库文件不会被修改；导入的数据也会一起删除。"],
+    details: ["本机导入的记录也会删除。原始题库文件不受影响。"],
   });
   if (!ok) return;
   try {

@@ -1,9 +1,9 @@
-"""考试说明页解析与「进入考试」地址构造（models.course）的单元测试。
+"""考试说明页解析与「进入考试」地址构造（courseark.platform.course）的单元测试。
 
 夹具均为合成 HTML，不含任何真实账号/学号/页面内容。
 """
 
-from models.course import Course
+from courseark.platform.course import Course
 
 NOTES_HTML = """
 <html><head><title>考试</title></head>

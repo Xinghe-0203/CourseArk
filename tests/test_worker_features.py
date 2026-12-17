@@ -7,20 +7,13 @@ Worker 功能分发测试
 
 import json
 import os
-import sys
 import threading
 import time
 from unittest.mock import patch
 
 import pytest
 
-WEBUI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for path in (os.path.join(WEBUI_ROOT, "worker"), WEBUI_ROOT,
-             os.path.join(WEBUI_ROOT, "cli_copy")):
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-from core import runtime  # noqa: E402
+from courseark import runtime
 
 
 class RecordingSink:
@@ -67,7 +60,7 @@ class RecordingSink:
 def runner_module(sandbox):
     import importlib
 
-    import runner
+    from worker import runner
     importlib.reload(runner)
     return runner
 
@@ -75,9 +68,9 @@ def runner_module(sandbox):
 @pytest.fixture()
 def sink():
     recorded = RecordingSink()
-    runtime.set_sink(recorded)
+    runtime.current().sink = recorded
     yield recorded
-    runtime.set_sink(None)
+    runtime.current().sink = None
 
 
 def _task(feature, params=None, course_id="c1", class_id="k1"):
@@ -95,7 +88,7 @@ def _task(feature, params=None, course_id="c1", class_id="k1"):
         "control_path": "",
         "task_dir": ".",
         "log_dir": ".",
-        "question_bank_path": os.path.join(WEBUI_ROOT, "data", "question_bank.db"),
+        "question_bank_path": os.path.join(os.environ["AUTOCXWEBUI_DATA_DIR"], "question_bank.db"),
     }
 
 
@@ -134,9 +127,9 @@ def test_course_all_dispatches_and_reports_stats(runner_module, sink):
         def do_finish(self):
             calls["homework"] = True
 
-    with patch("functions.deal_course.DealCourse.do_finish", fake_do_finish), \
-         patch("functions.deal_homework.DealHomework", FakeHomework):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.chapters.CourseTasks.do_finish", fake_do_finish), \
+         patch("courseark.execution.homework.HomeworkTasks", FakeHomework):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("course_all", {
             "course_all": {}, "video": {}, "answer": {},
         }), ui, sink)
@@ -160,11 +153,11 @@ def test_course_all_never_touches_independent_homework(runner_module, sink):
         def do_finish(self):
             calls["homework"] = True
 
-    with patch("functions.deal_course.DealCourse.do_finish", lambda self: None), \
-         patch("functions.deal_homework.DealHomework", FakeHomework):
+    with patch("courseark.execution.chapters.CourseTasks.do_finish", lambda self: None), \
+         patch("courseark.execution.homework.HomeworkTasks", FakeHomework):
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("course_all", {
             "course_all": {},
-        }), runner_module.TaskStatsUI(sink), sink)
+        }), runner_module.TaskProgress(sink), sink)
 
     assert "homework" not in calls, "course_all 不应触发独立作业"
 
@@ -181,8 +174,8 @@ def test_chapter_exam_dispatches(runner_module, sink):
             if seen["ui"]:
                 seen["ui"].record_exam_result(10, 4, 3, 1, 9, 1)
 
-    with patch("functions.deal_exam.DealExam", FakeExam):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.work.WorkService", FakeExam):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("chapter_exam"), ui, sink)
 
     assert seen["called"] is True
@@ -206,8 +199,8 @@ def test_independent_homework_dispatches(runner_module, sink):
             seen["selection"] = selection
             seen["ui"].record_course_result(2, 1, 0)
 
-    with patch("functions.deal_homework.DealHomework", FakeHomework):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.homework.HomeworkTasks", FakeHomework):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("independent_homework"), ui, sink)
 
     assert seen["called"] is True
@@ -227,9 +220,9 @@ def test_independent_homework_passes_selection(runner_module, sink):
     task = _task("independent_homework", {
         "selection": {"mode": "selected", "ids": ["57096674"]},
     })
-    with patch("functions.deal_homework.DealHomework", FakeHomework):
+    with patch("courseark.execution.homework.HomeworkTasks", FakeHomework):
         runner_module.run_feature(FakeUser(), FakeCourse(), task,
-                                  runner_module.TaskStatsUI(sink), sink)
+                                  runner_module.TaskProgress(sink), sink)
 
     assert seen["selection"] == {"mode": "selected", "ids": ["57096674"]}
 
@@ -247,8 +240,8 @@ def test_exam_feature_dispatches(runner_module, sink):
             seen["ui"].record_exam_result(10, 0, 9, 1, 9, 1)
 
     task = _task("exam", {"selection": {"mode": "all", "ids": []}})
-    with patch("functions.deal_exam_room.DealExamRoom", FakeExamRoom):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.exams.ExamTasks", FakeExamRoom):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), task, ui, sink)
 
     assert seen["called"] is True
@@ -278,8 +271,8 @@ def test_video_feature_collects_and_runs_batch(runner_module, sink):
                 self.ui.record_course_result(2, 0, 0)
             return {"success": 2, "failed": 0, "total": 2}
 
-    with patch("functions.deal_video.DealVideo", FakeDealVideo):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.video.VideoBatch", FakeDealVideo):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("video", {
             "video": {"mode": "real_time", "max_workers": 12},
         }), ui, sink)
@@ -297,8 +290,8 @@ def test_video_feature_handles_empty_course(runner_module, sink):
         def get_videos(self):
             return []
 
-    with patch("functions.deal_video.DealVideo", FakeDealVideo):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.video.VideoBatch", FakeDealVideo):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("video"), ui, sink)
 
     assert ui.stats["success"] == 0
@@ -313,8 +306,8 @@ def test_learn_count_passes_times_from_snapshot(runner_module, sink):
         captured["dwell"] = params["dwell"]
         return 7
 
-    with patch("functions.deal_time.run", fake_run):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.visits.run", fake_run):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("learn_count", {
             "learn_count": {"times": 25, "dwell": 12},
             "advanced": {"request_delay": 2.5},
@@ -341,8 +334,8 @@ def test_download_feature_all_chapters(runner_module, sink):
             captured["path"] = path
             return {"ok": 3, "fail": 1, "skipped": 2}
 
-    with patch("functions.deal_media.MediaDownload", FakeDownload):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.downloads.MediaDownload", FakeDownload):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("download", {
             "download": {"path": "data/downloads", "scope": "all"},
         }), ui, sink)
@@ -382,8 +375,8 @@ def test_download_feature_selected_chapters_only(runner_module, sink):
         def download_all(self, path):
             raise AssertionError("不应走全量下载分支")
 
-    with patch("functions.deal_media.MediaDownload", FakeDownload):
-        ui = runner_module.TaskStatsUI(sink)
+    with patch("courseark.execution.downloads.MediaDownload", FakeDownload):
+        ui = runner_module.TaskProgress(sink)
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("download", {
             "download": {"path": "data/downloads", "scope": "chapters", "chapters": ["k2"]},
         }), ui, sink)
@@ -394,7 +387,7 @@ def test_download_feature_selected_chapters_only(runner_module, sink):
 def test_unknown_feature_is_rejected(runner_module, sink):
     with pytest.raises(runner_module.TaskAborted):
         runner_module.run_feature(FakeUser(), FakeCourse(), _task("nonsense"),
-                                  runner_module.TaskStatsUI(sink), sink)
+                                  runner_module.TaskProgress(sink), sink)
 
 
 # ============================================================
@@ -479,7 +472,7 @@ def test_control_stop_inside_pause_raises(tmp_path, sink):
 
 
 def test_runtime_checkpoint_is_noop_without_control():
-    runtime.set_control(None)
+    runtime.current().control = None
     runtime.checkpoint()          # 不应抛错
     runtime.sleep(0)              # 不应阻塞
 

@@ -2,19 +2,19 @@
 课程目录服务：独立作业 / 独立考试的待做列表
 
 设计要点：
-- 列表由子进程 `worker/catalog_runner.py` 登录后只读拉取，Web 进程不持有超星 Session
+- 列表由子进程 `worker catalog` 登录后只读拉取，Web 进程不持有超星 Session
 - 结果缓存在 SQLite `course_catalog` 表，TTL 600 秒；`refresh=true` 强制重取
 - 子进程 stdout 每行一个 JSON：`log` / `catalog_result` / `catalog_failed`
 - 取数失败但仍有旧缓存时返回旧列表并带上 error，前端提示可重试
 """
 
-import json
-import os
 import subprocess
 import time
 
-from . import accounts, paths
-from .subprocess_runner import parse_record, spawn, stop_process, worker_env, write_json_atomic
+from courseark.redaction import redact
+
+from . import accounts
+from .subprocess_runner import account_job, parse_record, spawn, stop_process
 
 CATALOG_TTL = 600
 CATALOG_TIMEOUT = 180
@@ -22,7 +22,7 @@ KINDS = ("work", "exam")
 
 
 def fetch_catalog(db, account_id: str, course_id: str, kind: str = "work",
-                  refresh: bool = False) -> dict:
+                  refresh: bool = False, class_id: str = "") -> dict:
     """
     读取某账号某课程的作业 / 考试列表
 
@@ -38,32 +38,35 @@ def fetch_catalog(db, account_id: str, course_id: str, kind: str = "work",
     if not account:
         raise KeyError("账号不存在")
 
-    cached = db.get_catalog(account_id, course_id, kind)
+    course = db.get_course(account_id, course_id, class_id)
+    if not course:
+        raise ValueError("未找到对应的课程和班级，请先同步课程")
+    class_id = course["class_id"]
+    cached = db.get_catalog(account_id, course_id, kind, class_id=class_id)
     now = time.time()
     if cached and not refresh and now - float(cached.get("fetched_at") or 0) < CATALOG_TTL:
         return _response(cached, from_cache=True)
 
-    course = db.get_course(account_id, course_id) or {}
     job = {
-        "account_id": account["id"],
-        "account_label": account.get("label", ""),
-        "username": account["username"],
-        "password": account["password"],
+        **account_job(account),
         "course_id": course_id,
         "class_id": course.get("class_id", ""),
         "cpi": course.get("cpi", ""),
         "kind": kind,
-        "task_dir": paths.TASK_DIR,
     }
     try:
         items = _run_catalog_job(job)
     except RuntimeError as exc:
-        if cached:
-            # 仍展示旧列表，但明确告诉前端这次刷新失败
-            return _response(cached, from_cache=True, error=str(exc))
+        with accounts.current_credentials(account) as current:
+            if current and cached:
+                return _response(cached, from_cache=True, error=str(exc))
         raise
 
-    stored = db.save_catalog(account_id, course_id, kind, items, fetched_at=time.time())
+    with accounts.current_credentials(account) as current:
+        if not current:
+            raise RuntimeError("账号信息已变更，请重新读取目录")
+        stored = db.save_catalog(account_id, course_id, kind, items,
+                                 fetched_at=time.time(), class_id=class_id)
     return _response(stored, from_cache=False)
 
 
@@ -71,30 +74,19 @@ def _response(catalog: dict, from_cache: bool, error: str = "") -> dict:
     return {
         "account_id": catalog.get("account_id", ""),
         "course_id": catalog.get("course_id", ""),
+        "class_id": catalog.get("class_id", ""),
         "kind": catalog.get("kind", ""),
         "items": catalog.get("items") or [],
         "fetched_at": catalog.get("fetched_at"),
         "from_cache": bool(from_cache),
-        "error": error or "",
+        "error": redact(error),
     }
 
 
-def _job_path(job: dict) -> str:
-    os.makedirs(paths.TASK_DIR, exist_ok=True)
-    name = "catalog-{}-{}-{}.json".format(
-        str(job.get("account_id", ""))[:32], str(job.get("course_id", ""))[:32],
-        str(job.get("kind", "work")))
-    return os.path.join(paths.TASK_DIR, name.replace("/", "_").replace("\\", "_"))
-
-
 def _run_catalog_job(job: dict) -> list:
-    """启动 catalog_runner 子进程并解析 stdout；失败抛 RuntimeError（中文原因）"""
-    job_path = _job_path(job)
-    write_json_atomic(job_path, job)
-
-    runner = os.path.join(paths.ROOT_DIR, "worker", "catalog_runner.py")
+    """目录查询有总超时，返回值必须来自正常退出的 Worker。"""
     try:
-        process = spawn(runner, job_path, worker_env())
+        process = spawn("catalog", job)
     except OSError as exc:
         raise RuntimeError("无法启动作业列表读取进程，请重试") from exc
 
@@ -128,7 +120,7 @@ def _run_catalog_job(job: dict) -> list:
             failure = str(record.get("message") or "").strip() or "读取列表失败"
 
     if failure:
-        raise RuntimeError(failure)
-    if items is None:
+        raise RuntimeError(redact(failure))
+    if process.returncode != 0 or items is None:
         raise RuntimeError("读取作业列表失败，请稍后重试")
     return items

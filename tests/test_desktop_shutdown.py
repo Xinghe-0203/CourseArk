@@ -139,7 +139,7 @@ def test_session_shutdown_closes_open_playwright_browser(sandbox, monkeypatch):
     monkeypatch.setattr(service, "_launch_browser", lambda _playwright: browser)
 
     try:
-        result = service.open_browser("account-browser", "https://example.com/")
+        result = service.open_browser("account-browser", "https://i.chaoxing.com/")
         assert result["opened"] is True
         service.shutdown(grace=1)
 

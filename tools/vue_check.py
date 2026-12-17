@@ -12,6 +12,7 @@
 任何一步失败都会抛 AssertionError；report.json 与整页截图写入 output 目录。
 """
 
+import argparse
 import json
 import re
 import sys
@@ -203,7 +204,7 @@ def check(url: str, output: Path) -> bool:
             or drawer.get_by_text("没有匹配的日志").count() == 1
         )
         passed("失败任务详情给出具体原因，并可在抽屉内查看日志")
-        # 「重新执行」后旧任务（连同错误/未完成记录）应被删除，详情切到新任务
+        # 重试保留原任务及日志，详情切到后继，原任务从待处理队列退出。
         page.get_by_role("tab", name=re.compile("概览")).click()
         page.wait_for_timeout(400)
         old_task_id = drawer.locator(".kv-table dd").first.inner_text().strip()
@@ -215,12 +216,29 @@ def check(url: str, output: Path) -> bool:
         text = drawer.inner_text()
         assert "排队中" in text or "已定时" in text, text[:300]
         assert "任务未完成的部分" not in text and "为什么失败" not in text
-        old_status = page.evaluate(
-            "id => fetch('/api/tasks/' + id).then(response => response.status)", old_task_id
-        )
-        assert old_status == 404, old_status
-        passed("「重新执行」后旧任务及其错误记录被删除，详情切到新任务（排队中）")
+        new_task_id = drawer.locator(".kv-table dd").first.inner_text().strip()
+        assert new_task_id != old_task_id
+        original = page.request.get(f"{url}/api/tasks/{old_task_id}").json()
+        assert original["status"] in ("failed", "interrupted") and original["events"]
+        assert page.request.get(f"{url}/api/tasks/{old_task_id}/logs").text().strip()
+        replacement = page.request.get(f"{url}/api/tasks/{new_task_id}").json()
+        assert replacement["retry_of"] == old_task_id
+        assert replacement["status"] == "pending"
+        actionable = page.request.get(f"{url}/api/tasks?actionable=true").json()
+        assert all(item["id"] != old_task_id for item in actionable["items"])
+        passed("重试保留历史与日志，原记录退出需处理列表，详情切到新任务")
         shoot(page, "task-drawer-retried", full=False)
+        assert replacement["retry_source_available"] is True
+        drawer.get_by_role("button", name="查看原任务日志").click()
+        drawer.locator(".log-row").first.wait_for(timeout=10000)
+        assert old_task_id in drawer.inner_text()
+        assert drawer.locator(f'a[href="/api/tasks/{old_task_id}/logs"]').count() == 1
+        assert drawer.get_by_role("button", name="停止", exact=True).count() == 0
+        shoot(page, "task-drawer-source-logs", full=False)
+        drawer.get_by_role("button", name="返回重试任务").click()
+        assert drawer.locator(".kv-table dd").first.inner_text().strip() == new_task_id
+        assert drawer.locator(".log-row").count() == 0
+        passed("从重试详情打开原任务日志，下载指向原记录，返回后恢复重试任务")
         page.keyboard.press("Escape")
         page.locator(".drawer").wait_for(state="detached", timeout=10000)
         page.get_by_role("tab", name=re.compile("进行中")).click()
@@ -293,7 +311,23 @@ def check(url: str, output: Path) -> bool:
         assert upload_tab.count() == 1
         upload_tab.click()
         page.wait_for_timeout(300)
-        assert page.locator(".drop-zone").count() == 1  # 页签真的切过去了（不是被 inert 冻住）
+        assert page.locator(".drop-zone").count() == 1
+        page.get_by_role("tab", name=re.compile("粘贴 JSON")).click()
+        sample = {"question_text": "界面验收重复题目", "answer": "A"}
+        textbox = page.locator("#bank-content")
+        textbox.fill(json.dumps([sample, sample], ensure_ascii=False))
+        preview_button = page.locator(".modal-foot").get_by_role("button", name="预览")
+        commit_button = page.locator(".modal-foot").get_by_role("button", name="确认导入")
+        preview_button.click()
+        page.locator(".modal").get_by_text(re.compile(r"新增\s*1.*重复\s*1")).first.wait_for()
+        assert commit_button.is_enabled()
+        textbox.fill(json.dumps([sample], ensure_ascii=False))
+        assert commit_button.is_disabled()
+        preview_button.click()
+        page.locator(".modal").get_by_text(re.compile(r"新增\s*1.*重复\s*0")).first.wait_for()
+        commit_button.click()
+        page.locator(".modal").get_by_text("导入完成", exact=True).wait_for()
+        passed("导入预览按题目去重，编辑后需要重新预览，确认后只写入一次")
         page.keyboard.press("Escape")
         page.locator(".modal").wait_for(state="detached", timeout=10000)
         # 清空的二次确认要求输入指定文字，取消后数据不动
@@ -394,11 +428,13 @@ def check(url: str, output: Path) -> bool:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="使用临时数据验收 Vue 页面并保存截图")
+    parser.add_argument("--output", type=Path, default=ROOT / "docs" / "vue-validation")
+    args = parser.parse_args()
     app, sandbox = prepare()
     server, url = serve(app)
-    output = ROOT / "docs" / "vue-validation"
     try:
-        ok = check(url, output)
+        ok = check(url, args.output)
     finally:
         stop(server)
     print("数据目录：", sandbox)

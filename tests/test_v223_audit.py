@@ -1,31 +1,7 @@
-"""v2.2.3 独立复核（task-12 / backend-api）：只读审计，不修改产品代码。
+"""完成记录、答题回顾、设置兼容性回归。所有样本均在隔离数据库中生成。"""
 
-覆盖 Lead 声称已修好的三件事：
-1. 考试「已完成」必须能解释清楚（/api/completed 的 outcome.reason、task_detail 的 answers_note）；
-2. 「已完成」专页数据源 GET /api/completed 的契约（过滤、分页、汇总、考试字段、原因优先级）；
-3. settings.ui（「不再提醒」与每页条数）的归一与持久化。
+from app import settings as settings_module
 
-另含反例尝试与真实数据目录的只读复核。真实数据用 sqlite `mode=ro` 打开，
-不会写库、不会触发同步，也不会调用 start/submit。
-"""
-
-import json
-import os
-import sqlite3
-import sys
-
-import pytest
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-
-from app import settings as settings_module  # noqa: E402
-
-
-# ============================================================
-# 通用辅助
-# ============================================================
 
 def _db():
     from app.main import db
@@ -260,7 +236,7 @@ def test_completed_exam_field_from_params_and_units(app_client):
     item = app_client.get("/api/completed").json()["items"][0]
     assert item["exam"] == {
         "title": "vue3第一章测试题", "exam_id": "11021171",
-        "url": "https://mooc1.chaoxing.com/x?enc=abc",
+        "url": "https://mooc1.chaoxing.com/x?enc=[已隐藏]",
         "already_done": False, "detail": "",
     }
     # 非考试任务没有 exam 字段值
@@ -448,127 +424,15 @@ def test_boundary_interrupted_and_failed_without_cause_keep_reason_empty(app_cli
     assert "版本之前" not in items["b-failed"]["outcome"]["reason"]
 
 
-# ============================================================
-# 真实数据目录只读复核：历史三条 succeeded 考试任务
-# ============================================================
-
-_REAL_DATA_DIR = os.environ.get(
-    "AUTOCXWEBUI_REAL_DATA_DIR", r"C:\Users\Zora\AppData\Roaming\AutoCxWebUI")
-_REAL_DB = os.path.join(_REAL_DATA_DIR, "webui.db")
-# Lead 给出的三条任务 id 前缀（数据库里是 32 位 uuid hex）
-_AUDIT_PREFIXES = ("606b4d0a2918", "547ca1d40a88", "0785abb1eb3d")
-
-
-class _ReadOnlyDB:
-    """只读事件查询：实现 Database.list_events 的同一语义，用于真实库审计"""
-
-    def __init__(self, path):
-        uri = "file:" + path.replace("\\", "/") + "?mode=ro"
-        self._conn = sqlite3.connect(uri, uri=True)
-        self._conn.row_factory = sqlite3.Row
-
-    def close(self):
-        self._conn.close()
-
-    def list_events(self, task_id, after_id=0, limit=200, level=None, event=None,
-                    latest=False, business=False):
-        clauses = ["task_id = ?", "id > ?"]
-        params = [task_id, int(after_id or 0)]
-        if level and level != "all":
-            if level == "problem":
-                clauses.append("level IN ('warning', 'error')")
-            else:
-                clauses.append("level = ?")
-                params.append(level)
-        if event and event != "all":
-            clauses.append("event = ?")
-            params.append(event)
-        if business:
-            clauses.append(
-                "(event NOT IN ('log', 'task_progress', 'work_progress', "
-                "'media_progress', 'worker_exit') OR (event = 'log' "
-                "AND level IN ('warning', 'error')))")
-        params.append(int(limit))
-        order = "DESC" if latest else "ASC"
-        rows = [dict(row) for row in self._conn.execute(
-            f"SELECT * FROM task_events WHERE {' AND '.join(clauses)} "
-            f"ORDER BY id {order} LIMIT ?", tuple(params)).fetchall()]
-        return list(reversed(rows)) if latest else rows
-
-
-def _find_real_rows(prefixes=_AUDIT_PREFIXES):
-    """按 id 前缀找到 Lead 报的三条历史考试任务；只读连接"""
-    conn = sqlite3.connect(
-        "file:" + _REAL_DB.replace("\\", "/") + "?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    rows = []
-    try:
-        for prefix in prefixes:
-            found = [dict(row) for row in conn.execute(
-                "SELECT * FROM tasks WHERE id LIKE ? ORDER BY created_at",
-                (prefix + "%",)).fetchall()]
-            assert len(found) <= 1, f"前缀 {prefix} 匹配到 {len(found)} 条任务"
-            rows.extend(found)
-    finally:
-        conn.close()
-    return rows
-
-
-@pytest.mark.skipif(not os.path.exists(_REAL_DB),
-                    reason=f"真实数据目录不存在: {_REAL_DB}")
-def test_real_history_exam_tasks_explain_outcome(monkeypatch):
-    """历史三条 succeeded 考试任务：outcome.reason 非空且提到「逐题回顾」"""
-    import app.main as main_module
-
-    rows = _find_real_rows()
-    assert len(rows) == 3, (
-        "没有找到 Lead 报的三条历史任务，实际找到: "
-        + json.dumps([row["id"] for row in rows], ensure_ascii=False))
-
-    fake = _ReadOnlyDB(_REAL_DB)
-    monkeypatch.setattr(main_module, "db", fake)
-    try:
-        for row in rows:
-            assert row["feature"] == "exam", row["id"]
-            assert row["status"] == "succeeded", row["id"]
-            view = main_module._completed_view(row)
-            reason = view["outcome"]["reason"]
-            print("\n[真实数据] task={} status={} answers_count={} exam={} reason={}".format(
-                row["id"], row["status"], view["answers_count"],
-                json.dumps(view["exam"], ensure_ascii=False), reason))
-            assert reason, "task {} 的 outcome.reason 为空".format(row["id"])
-            assert "逐题回顾" in reason, (
-                "task {} 的 reason 没有提到逐题回顾: {}".format(row["id"], reason))
-            assert view["answers_count"] == 0
-    finally:
-        fake.close()
-
-
-def _print_real_evidence():
-    """命令行只读审计：python tests/test_v223_audit.py（打印，不写库）"""
-    if not os.path.exists(_REAL_DB):
-        print("真实数据库不存在: " + _REAL_DB)
-        return 1
-    import app.main as main_module
-    rows = _find_real_rows()
-    print("找到历史考试任务 {} 条:".format(len(rows)))
-    fake = _ReadOnlyDB(_REAL_DB)
-    original_db = main_module.db
-    main_module.db = fake
-    try:
-        for row in rows:
-            view = main_module._completed_view(row)
-            print("- task={} feature={} status={}".format(
-                row["id"], row["feature"], row["status"]))
-            print("  answers_count={} exam={}".format(
-                view["answers_count"], json.dumps(view["exam"], ensure_ascii=False)))
-            print("  outcome={}".format(json.dumps(view["outcome"], ensure_ascii=False)))
-            print("  duration_seconds={}".format(view["duration_seconds"]))
-    finally:
-        main_module.db = original_db
-        fake.close()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_print_real_evidence())
+def test_historical_exam_tasks_explain_outcome(app_client):
+    """兼容仅有成功状态、仅有统计和同时有旧事件的三类历史任务。"""
+    account = _create_account(app_client)
+    for index, stats in enumerate(({}, {"success": 1, "total": 1}, _exam_unit())):
+        _create_task(f"history-{index}", account["id"], stats=stats)
+    _event("history-2", "task_succeeded", {"stats": {"success": 1}})
+    items = app_client.get("/api/completed").json()["items"]
+    assert len(items) == 3
+    for item in items:
+        assert item["status"] == "succeeded" and item["feature"] == "exam"
+        assert "逐题回顾" in item["outcome"]["reason"]
+        assert item["answers_count"] == 0

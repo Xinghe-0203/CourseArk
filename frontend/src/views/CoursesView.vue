@@ -133,24 +133,24 @@ async function openChaoxing() {
 
 async function openVerifyWindow() {
   const bridge = desktopBridge();
-  if (!bridge || !selected.value) {
-    await openChaoxing();
+  if (!bridge || !selected.value) return;
+  const { account } = selected.value;
+  if (!account.session?.has_session) {
+    toast.warning("请先点「验证登录」，确认当前账号后再打开验证窗");
     return;
   }
-  const account = selected.value.account;
-  let cookies: Record<string, unknown>[] = [];
+  openBusy.value = account.id;
   try {
-    if (account.session?.has_session) {
-      // 把已保存的登录态注入验证窗，打开就是已登录状态
-      cookies = (await api.accounts.sessionCookies(account.id)).items;
+    const { items, revision } = await api.accounts.sessionCookies(account.id);
+    if (selected.value?.account.id !== account.id) return;
+    const opened = await bridge.openVerify({ accountId: account.id, cookies: items, revision });
+    if (!opened && selected.value?.account.id === account.id) {
+      toast.warning("应用内验证窗没有打开，可用「打开学习通」在浏览器中继续");
     }
-  } catch {
-    cookies = []; // 没有会话也能打开验证窗，用户在里面手动登录
-  }
-  const opened = await bridge.openVerify({ accountId: account.id, cookies });
-  if (!opened) {
-    toast.warning("应用内验证窗没有打开，已改用系统浏览器");
-    await openChaoxing();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    openBusy.value = "";
   }
 }
 
@@ -275,7 +275,10 @@ function mission(course: Course) {
               <span class="muted">上次同步：{{ shortStamp(selected.account.last_sync_at) }}</span>
               <span v-if="sessionText" class="muted">· {{ sessionText }}</span>
               <span v-if="selected.account.last_sync_status === 'failed'" class="error-ink">
-                上次同步失败：{{ selected.account.last_error || "未知原因" }}
+                上次同步失败，{{ selected.account.last_sync_error || selected.account.last_error || "原因未知" }}
+              </span>
+              <span v-else-if="selected.account.last_sync_status === 'partial'" class="warning-ink">
+                {{ selected.account.last_sync_error || "部分课程进度未更新" }}
               </span>
               <span class="muted">任务点数来自平台，点「同步课程」刷新。</span>
             </div>
@@ -321,10 +324,12 @@ function mission(course: Course) {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="course in selected.courses" :key="course.course_id + course.class_id">
+                <tr v-for="course in selected.courses" :key="course.course_id + ':' + course.class_id">
                   <td>
                     <span class="cell-main">{{ course.name }}</span>
-                    <span class="cell-sub">{{ course.author || "—" }}</span>
+                    <span class="cell-sub">
+                      {{ course.author || "—" }}<template v-if="course.class_id"> · 班级 {{ course.class_id }}</template>
+                    </span>
                   </td>
                   <td>
                     <div class="row between small muted">
@@ -337,7 +342,10 @@ function mission(course: Course) {
                       thin
                       style="margin-top: 4px"
                     />
-                    <span class="cell-sub">
+                    <span v-if="course.progress_stale" class="cell-sub warning-ink">
+                      {{ course.synced_at ? "沿用上次进度" : "本次未获取进度" }}
+                    </span>
+                    <span v-else class="cell-sub">
                       {{ mission(course).all ? `待完成 ${mission(course).pending} 项` : "还没有同步到任务点" }}
                     </span>
                   </td>
@@ -375,6 +383,7 @@ function mission(course: Course) {
                         openCreate({
                           accountId: selected.account.id,
                           courseId: course.course_id,
+                          classId: course.class_id,
                         })
                       "
                     >
@@ -390,7 +399,7 @@ function mission(course: Course) {
         <div class="row small muted">
           <BookOpen :size="13" />
           <span>任务点数字来自平台同步；做任务时以平台为准。课程任务点、独立作业、独立考试分别创建任务。</span>
-          <button v-if="desktopBridge()" class="btn link small right" @click="openVerifyWindow">
+          <button v-if="desktopBridge()" class="btn link small right" :disabled="Boolean(openBusy) || !selected.account.enabled" @click="openVerifyWindow">
             在应用内打开学习通（可捕获考试地址）
           </button>
         </div>

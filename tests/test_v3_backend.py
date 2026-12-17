@@ -97,7 +97,7 @@ def test_unhandled_exception_becomes_json_500_with_reference(sandbox):
     def _boom():
         raise RuntimeError("内部细节 C:\\Users\\someone\\secret")
 
-    client = TestClient(app, raise_server_exceptions=False)
+    client = TestClient(app, base_url="http://127.0.0.1:8848", raise_server_exceptions=False)
     response = client.get("/api/_boom")
     assert response.status_code == 500
     body = response.json()
@@ -700,16 +700,16 @@ def test_bank_preview_handles_more_rows_than_sql_variable_limit(sandbox):
 
 def test_question_bank_switch_reaches_the_worker(sandbox):
     settings.apply_updates({"question_bank": {"enabled": False, "auto_save": False}})
-    from worker.common import build_base_config
+    from courseark.config import job_options
     db = Database()
     try:
         manager = TaskManager(db, EventHub())
         account = accounts.create_account("13800002444", "pw")
         row = db.create_task({"id": "f" * 32, "account_id": account["id"], "feature": "course_all",
                               "status": "pending", "params": {}})
-        task_file = manager._build_task_file(row, accounts.get_account(account["id"], public=False))
+        task_file = manager._build_task_payload(row, accounts.get_account(account["id"], public=False))
         assert task_file["question_bank_enabled"] is False
-        config = build_base_config(task_file, "task")
+        config = job_options(task_file, "task")
         assert config["question_bank"]["enabled"] is False
         assert config["question_bank"]["auto_save"] is False
         assert config["question_bank"]["db_path"] == paths.QUESTION_BANK_FILE

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from media.live import Live
+from courseark.platform.media.live import Live
 
 
 def _live(**property_extra):
@@ -32,7 +32,7 @@ def test_heartbeat_sends_referer_and_reports_success(monkeypatch):
         captured["headers"] = headers or {}
         return "@success"
 
-    monkeypatch.setattr("media.live.doGet", fake_get)
+    monkeypatch.setattr("courseark.platform.media.live.doGet", fake_get)
     live = _live()
 
     assert live.do_finish() is True
@@ -45,7 +45,7 @@ def test_heartbeat_sends_referer_and_reports_success(monkeypatch):
 
 
 def test_heartbeat_rejection_keeps_platform_answer(monkeypatch):
-    monkeypatch.setattr("media.live.doGet", lambda url, headers=None, **kwargs: "@fail")
+    monkeypatch.setattr("courseark.platform.media.live.doGet", lambda url, headers=None, **kwargs: "@fail")
     live = _live()
 
     assert live.do_finish() is False
@@ -54,7 +54,7 @@ def test_heartbeat_rejection_keeps_platform_answer(monkeypatch):
 
 
 def test_heartbeat_empty_response_explains_login(monkeypatch):
-    monkeypatch.setattr("media.live.doGet", lambda url, headers=None, **kwargs: "")
+    monkeypatch.setattr("courseark.platform.media.live.doGet", lambda url, headers=None, **kwargs: "")
     live = _live()
 
     assert live.do_finish() is False
@@ -63,7 +63,7 @@ def test_heartbeat_empty_response_explains_login(monkeypatch):
 
 def test_missing_stream_name_is_explained(monkeypatch):
     live = Live({"jobid": "live-1", "property": {"title": "无流"}}, {"User-Agent": "ua"}, {}, "c1")
-    monkeypatch.setattr("media.live.doGet", lambda *a, **k: "@success")
+    monkeypatch.setattr("courseark.platform.media.live.doGet", lambda *a, **k: "@success")
 
     assert live.do_finish() is False
     assert "streamName" in live.last_error
@@ -80,28 +80,28 @@ class FakeLog:
 
 
 def test_live_without_duration_is_skipped_not_failed(monkeypatch):
-    from functions.deal_video import DealVideo
+    from courseark.execution.video import VideoBatch
 
     live = _live()
     live.get_status = Mock(return_value={"temp": {"data": {"duration": 0}}})
     live.do_finish = Mock(return_value=True)
 
-    assert DealVideo.run_live(live, Mock(), FakeLog()) is False
+    assert VideoBatch.run_live(live, Mock(), FakeLog()) is False
     assert live.skipped is True
     assert "尚未开播" in live.last_error
     live.do_finish.assert_not_called()
 
 
 def test_batch_marks_unstarted_live_as_skipped(monkeypatch):
-    from functions.deal_video import DealVideo
+    from courseark.execution.video import VideoBatch
 
     events = []
-    monkeypatch.setattr("core.runtime.emit", lambda event, *args, **kwargs: events.append((event, args, kwargs)))
+    monkeypatch.setattr("courseark.runtime.emit", lambda event, *args, **kwargs: events.append((event, args, kwargs)))
     live = _live()
     live.name = "7.3 第三次直播课"
     live.get_status = Mock(return_value={"temp": {"data": {"duration": None}}})
 
-    result = DealVideo(Mock(), Mock(), FakeLog()).batch_run_videos([{"video": live, "mode": "live"}], 1)
+    result = VideoBatch(Mock(), Mock(), FakeLog()).batch_run_videos([{"video": live, "mode": "live"}], 1)
 
     assert result["failed"] == 0
     payload = [k["payload"] for e, a, k in events if e == "work_result"][0]
